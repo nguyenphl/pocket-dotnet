@@ -188,8 +188,12 @@ SPEC = {
 			"steps": [
 				{
 					"tag": "Bản chất",
-					"heading": "IQueryable dịch sang SQL; IEnumerable lọc trên RAM!",
-					"body": "IQueryable giữ Expression Tree để EF Core dịch thành câu SQL `WHERE/TOP` chạy ở DB. Nếu lỡ gọi `.ToList()` hoặc ép về `IEnumerable` quá sớm, toàn bộ bảng bị kéo về RAM app rồi mới lọc!",
+					"heading": "IQueryable dịch sang SQL; IEnumerable kéo cả bảng lên RAM!",
+					"body": (
+						"1) `IQueryable<T>` giữ Expression Tree: mọi `.Where()`, `.OrderBy()`, `.Take()` được EF Core biên dịch thành 1 câu SQL `SELECT ... WHERE ... LIMIT` chạy ngay tại DB.\n"
+						"2) Nếu bạn gọi `.ToList()` sớm hoặc ép kiểu sang `IEnumerable<T>` trước khi `.Where()`, EF Core tải TOÀN BỘ hàng triệu dòng về RAM app rồi C# mới lọc (Client-side evaluation) -> gây OOM crash!\n"
+						"3) Tracking mặc định: EF Core giữ snapshot mọi entity trong ChangeTracker để so sánh lúc `SaveChanges()` -> tốn RAM/CPU nếu chỉ đọc."
+					),
 					"code": "var users = await db.Users.AsNoTracking()\n  .Where(u => u.IsActive)\n  .Select(u => new UserDto(u.Id, u.Name))\n  .ToListAsync(ct);",
 					"takeaway": "Query chỉ đọc dùng AsNoTracking() + Select() projection; tránh Include quá sâu gây Cartesian Explosion (hoặc dùng AsSplitQuery()).",
 				},
@@ -449,9 +453,74 @@ SPEC = {
 		{
 			"tag": "MSA/Gateway",
 			"q": "Tại sao không viết luôn Business Logic (tính tiền, kiểm tra kho) vào API Gateway (YARP/Ocelot)?",
-			"physics": "API Gateway là nút cổ chai (single point of contention) nhận toàn bộ traffic vào hệ thống. Nhét logic/DB call vào Gateway làm tăng latency toàn hệ thống, khó scale độc lập và biến MSA thành Monolith phân tán.",
+			"physics": (
+				"1) Single Point of Bottleneck: API Gateway nhận 100% traffic của toàn hệ thống -> nhét DB call/logic vào đây làm tăng latency mọi endpoint và không scale riêng lẻ từng domain được.\n"
+				"2) Distributed Monolith: Mọi team đều phải sửa & deploy lại cùng 1 repo Gateway mỗi khi đổi nghiệp vụ."
+			),
 			"senior": "API Gateway chỉ làm Cross-Cutting Concerns: TLS termination, Auth/JWT verify, Rate Limiting, Routing, Logging/TraceId. Business logic nằm ở từng Microservice.",
 			"exception": "Có thể dùng lớp BFF (Backend for Frontend) mỏng riêng để gộp response cho Mobile/Web nếu cần, nhưng không chứa core domain logic.",
+		},
+		{
+			"tag": "Deadlock",
+			"q": "Tại sao không gọi `.Result` hoặc `.Wait()` để biến hàm `async` thành đồng bộ khi lười sửa signature?",
+			"physics": (
+				"1) ThreadPool Starvation: Khi 100 request cùng gọi `.Result`, 100 ThreadPool thread bị block đứng im chờ Task con (mà Task con cũng cần lấy 1 thread từ chính ThreadPool đó để chạy tiếp callback sau `await`!).\n"
+				"2) Hill-climbing trễ 500ms: ThreadPool chỉ nhả thêm thread mới chậm rãi (1-2 thread mỗi giây) -> CPU chỉ 5% nhưng toàn bộ API timeout hàng loạt!\n"
+				"3) Deadlock trên SynchronizationContext cũ (UI/WPF/ASP.NET Framework)."
+			),
+			"senior": "Async all the way down (`await` từ Controller xuống tới DB/HTTP) và luôn truyền `CancellationToken`.",
+			"exception": "Chỉ ở hàm `Main` (nếu C# cũ chưa có `async Task Main`) hoặc khởi tạo đồng bộ 1 lần lúc app boot chưa có tải.",
+		},
+		{
+			"tag": "ValueTask",
+			"q": "Nếu `ValueTask<T>` tiết kiệm cấp phát Heap hơn `Task<T>`, tại sao không thay toàn bộ `Task<T>` bằng `ValueTask<T>`?",
+			"physics": (
+				"1) `ValueTask<T>` là struct bọc kết quả đồng bộ hoặc `IValueTaskSource` tái sử dụng (pooled). Nếu bạn `await` cùng 1 `ValueTask` 2 lần, hoặc dùng `Task.WhenAll(...)`, hoặc gọi `.GetAwaiter().GetResult()` khi chưa xong -> **Undefined Behavior / Crash / Đọc nhầm dữ liệu của request khác**!\n"
+				"2) Kích thước struct `ValueTask<T>` to hơn tham chiếu `Task<T>` (tốn copy stack ở hàm thường)."
+			),
+			"senior": "Mặc định dùng `Task<T>` cho an toàn; chỉ dùng `ValueTask<T>` ở hot path có tỷ lệ hoàn thành đồng bộ >90% (vd: Cache hit, `ChannelReader`, `Socket.ReceiveAsync`).",
+			"exception": "Người gọi `ValueTask<T>` phải `await` đúng 1 lần duy nhất ngay lập tức (hoặc gọi `.AsTask()` nếu cần giữ lại).",
+		},
+		{
+			"tag": "EF Core",
+			"q": "Tại sao EF Core query `.Include()` 3-4 bảng con 1-nhiều lại làm chậm và tràn RAM dù SQL đơn giản?",
+			"physics": (
+				"1) Cartesian Explosion: Nếu 1 Order có 10 Items, 5 Payments, 4 Notes -> câu `LEFT JOIN` đơn lẻ sinh ra `10 × 5 × 4 = 200` dòng lặp lại nguyên dữ liệu Order! Nếu có 1.000 Orders -> DB và EF phải truyền & parse 200.000 dòng thừa.\n"
+				"2) ChangeTracker Overhead: Mặc định EF Core tạo bản snapshot từng entity để theo dõi thay đổi -> tốn RAM Gen 2 nếu query chỉ để đọc."
+			),
+			"senior": "Dùng `AsNoTracking()` + `Select()` projection chỉ lấy DTO cần thiết; nếu buộc phải `Include()` nhiều nhánh 1-nhiều hãy dùng `.AsSplitQuery()`.",
+			"exception": "Query cần sửa rồi gọi `SaveChanges()` thì giữ tracking; `Include` 1 bảng con nhỏ không cần `AsSplitQuery`.",
+		},
+		{
+			"tag": "Memory/GC",
+			"q": "Tại sao không dùng `string +`, `.Substring()`, `[Logger]` bình thường trên hot path 10.000 RPS?",
+			"physics": (
+				"1) String là Immutable: `.Split()` / `.Substring()` / `+` liên tục tạo hàng triệu object rác đẩy vào Gen 0 -> kích hoạt GC liên tục đốt CPU.\n"
+				"2) Mảng buffer/string >= 85.000 bytes rơi thẳng vào **LOH (Large Object Heap)** — LOH ít được compact nên dễ phân mảnh làm tăng vọt RAM tiến trình.\n"
+				"3) `logger.LogInformation(\"Order {Id}\", id)` với `int id` gây **Boxing** value type lên Heap và cấp phát mảng `object[]`."
+			),
+			"senior": "Dùng `ReadOnlySpan<char>` / `ArrayPool<byte>.Shared` (0-alloc) và `[LoggerMessage]` Source Generator của .NET 6+.",
+			"exception": "Code nghiệp vụ/CRUD chạy vài request/phút cứ ưu tiên code dễ đọc trước, không cần tối ưu sớm.",
+		},
+		{
+			"tag": "Concurrency",
+			"q": "Tại sao `async void` và `ConcurrentDictionary.GetOrAdd(k, factory)` lại là 2 cái bẫy production?",
+			"physics": (
+				"1) `async void`: Không trả về `Task` nên caller không `await` được; nếu bên trong ném Exception, nó văng thẳng ra ThreadPool/SynchronizationContext và **làm sập (crash) toàn bộ process**!\n"
+				"2) `ConcurrentDictionary.GetOrAdd(key, valueFactory)`: Dictionary KHÔNG giữ lock trong lúc chạy `valueFactory` -> nếu 2 thread cùng miss 1 key, `valueFactory` chạy **2 LẦN song song** (dễ leak connection/lock nếu tạo resource đắt tiền!)."
+			),
+			"senior": "Luôn dùng `async Task` (đẩy fire-and-forget vào `Channel<T>` + `BackgroundService`); bọc `Lazy<T>` trong `ConcurrentDictionary<K, Lazy<V>>` để đảm bảo factory chỉ chạy đúng 1 lần.",
+			"exception": "Chỉ được dùng `async void` ở UI Event Handler (`button_Click`) nhưng vẫn phải bọc `try/catch` toàn bộ bên trong.",
+		},
+		{
+			"tag": "Caching",
+			"q": "Tại sao chạy 5 Pod Kubernetes không chỉ dùng `IMemoryCache` và vì sao Redis dễ bị Cache Stampede?",
+			"physics": (
+				"1) Lệch dữ liệu giữa các Pod: Pod A update DB và xoá `IMemoryCache` của Pod A, nhưng Pod B/C/D/E vẫn giữ cache cũ gây sai dữ liệu cho user.\n"
+				"2) Cache Stampede (Thundering Herd): Một hot key trên Redis vừa hết hạn (TTL=0) đúng lúc 5.000 request ập tới -> CẢ 5.000 request cùng cache miss và cùng đâm thẳng xuống Postgres đánh sập DB!"
+			),
+			"senior": "Dùng `HybridCache` (.NET 9) hoặc `IDistributedCache` (Redis) kết hợp Single-flight lock (`SemaphoreSlim` theo key) + Pub/Sub invalidation để chỉ 1 request chui xuống DB nạp lại cache.",
+			"exception": "Dữ liệu tĩnh cực ít đổi (danh sách quốc gia, cấu hình chung) có thể cache ở `IMemoryCache` mỗi pod với TTL ngắn.",
 		},
 	],
 }
