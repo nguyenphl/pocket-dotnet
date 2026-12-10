@@ -183,6 +183,35 @@ SPEC = {
 				},
 			],
 		},
+		{
+			"id": "dn_senior_diag",
+			"level": "adv",
+			"title": "[Senior] Profiling (dotnet-counters/dump), OpenTelemetry & Graceful Shutdown",
+			"steps": [
+				{
+					"tag": "Debug Prod",
+					"heading": "Bắt Memory Leak & ThreadPool Starvation bằng dotnet-tools",
+					"body": "Senior không đoán mò bằng mắt: dùng `dotnet-counters monitor` xem `threadpool-queue-length` (tăng vọt = starvation!), `gen-2-gc-count`, `loh-size`. Khi nghi leak RAM, lấy snapshot bằng `dotnet-gcdump collect` rồi mở soi xem class nào giữ tham chiếu (hay gặp: event handler không `+=/-=`, `CancellationTokenSource.Register` quên `Dispose`, `IMemoryCache` không set SizeLimit).",
+					"diagram": (
+						"dotnet-counters -> thấy threadpool-queue-length tăng\n"
+						"   └─▶ dotnet-trace / dotnet-dump -> tìm .Result/.Wait()\n"
+						"dotnet-counters -> thấy Gen2/LOH tăng không giảm\n"
+						"   └─▶ dotnet-gcdump -> soi GC Root giữ object!"
+					),
+					"code": "dotnet-counters monitor -p <PID> --counters System.Runtime\ndotnet-gcdump collect -p <PID>",
+					"fact": "Trick: `[LoggerMessage(Level = LogLevel.Information, Message = \"Order {Id}\")]` dùng Source Generator của .NET 6+ tạo log KHÔNG boxing, KHÔNG cấp phát mảng params object[]!",
+					"takeaway": "Biết quy trình dotnet-counters -> dotnet-trace/gcdump là điểm cộng cực lớn ở vòng Senior.",
+				},
+				{
+					"tag": "Kiến trúc",
+					"heading": "Graceful Shutdown, Rate Limiting & OpenTelemetry",
+					"body": "Khi Kubernetes gửi `SIGTERM` để scale down pod, ASP.NET Core kích hoạt `IHostedService.StopAsync(ct)` và chờ hết timeout (mặc định 30s) để hoàn thành các HTTP request đang chạy dở (nên phải truyền `CancellationToken` tới DB/HttpClient!). Dùng `AddRateLimiter` (Sliding Window / Token Bucket) bảo vệ API ngay ở middleware đầu.",
+					"code": "builder.Services.AddOpenTelemetry().WithTracing(t => t.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation());",
+					"fact": "Nếu pod Kubernetes bị kill giữa chừng (502 Bad Gateway lúc deploy), kiểm tra `HostOptions.ShutdownTimeout` (nâng lên 30–60s) và `preStop` sleep 5s để kube-proxy kịp rút endpoint!",
+					"takeaway": "Graceful shutdown + CancellationToken + OpenTelemetry traceId giúp hệ thống zero-downtime khi deploy.",
+				},
+			],
+		},
 	],
 	"shorts": [
 		{"id": "dns1", "title": "Captive Dependency", "core": "Singleton giữ Scoped service làm Scoped sống mãi như Singleton.", "analogy": "Khách thuê phòng theo ngày (Scoped) bị nhốt luôn vào hợp đồng trọn đời của chủ nhà (Singleton).", "one_liner": "Không inject Scoped (như DbContext) vào Singleton; hãy dùng IServiceScopeFactory."},
@@ -192,6 +221,8 @@ SPEC = {
 		{"id": "dns5", "title": "Span<T> & Zero-Alloc", "core": "ref struct trỏ trực tiếp vào lát cắt bộ nhớ mà không cấp phát trên Heap.", "analogy": "Đặt thước kẻ lên trang sách gốc để đọc đoạn cần thiết thay vì photo ra tờ giấy mới.", "one_liner": "Span<T> loại bỏ cấp phát trung gian trên hot path, giảm gánh nặng cho GC Gen 0/LOH."},
 		{"id": "dns6", "title": "Middleware Order", "core": "Middleware chạy FIFO lúc vào, LIFO lúc ra; sai thứ tự sẽ hỏng Auth/CORS/Exception.", "analogy": "Dây chuyền kiểm tra an ninh sân bay: Soi vé (Auth) phải đứng trước Cổng lên máy bay (Authz).", "one_liner": "UseExceptionHandler đầu tiên -> Routing -> CORS -> Authentication -> Authorization -> Endpoints."},
 		{"id": "dns7", "title": "IOptionsSnapshot vs Monitor", "core": "Snapshot là Scoped (reload mỗi request); Monitor là Singleton (reload nóng qua OnChange).", "analogy": "Snapshot là tờ báo sáng đọc mỗi lượt; Monitor là bảng điện tử tự nhảy số ngay khi có tin.", "one_liner": "Dùng ValidateOnStart() kèm IOptionsMonitor nếu Singleton cần đọc config cập nhật nóng."},
+		{"id": "dns8", "title": "[LoggerMessage] 0-Alloc", "core": "Source-generated logging không boxing value type và không cấp phát mảng params object[].", "analogy": "In sẵn mẫu phiếu điền tên thay vì mỗi lần viết lại cả tờ từ đầu.", "one_liner": "Dùng [LoggerMessage] trên hot path để giảm rác Gen 0 cho GC."},
+		{"id": "dns9", "title": "Graceful Shutdown (SIGTERM)", "core": "Truyền CancellationToken từ Request/StopAsync xuống DB & preStop hook để không rớt 502 lúc deploy.", "analogy": "Đóng cửa hàng: ngừng nhận khách mới trước, phục vụ xong khách đang ăn rồi mới tắt đèn.", "one_liner": "Phối hợp Graceful Shutdown + CancellationToken + preStop sleep 5s trên Kubernetes."},
 	],
 	"twists": [
 		{
@@ -230,6 +261,18 @@ SPEC = {
 			"why": "Lọc trên IEnumerable diễn ra ở client (LINQ to Objects) sau khi đã tải toàn bộ hàng triệu dòng vào RAM + EF ChangeTracker.",
 			"interview_say": "Kiểm tra lại kiểu trả về (giữ IQueryable trước ToListAsync), thêm AsNoTracking() và Select() projection chỉ lấy cột cần thiết.",
 		},
+		{
+			"scenario": "Mỗi lần deploy phiên bản mới lên Kubernetes (rolling update), người dùng gặp vài chục lỗi 502 Bad Gateway trong 5 giây đầu!",
+			"options": [
+				"Pod tắt quá nhanh trước khi Load Balancer/kube-proxy rút IP; thêm preStop sleep 5s + ShutdownTimeout + Graceful Shutdown",
+				"Do GC Gen 2 chạy lúc khởi động app",
+				"Do thiếu AsNoTracking() trong EF Core",
+				"Do IHttpClientFactory giữ socket quá lâu",
+			],
+			"answer": 0,
+			"why": "SIGTERM tới pod song song với việc kube-proxy cập nhật iptables; nếu Kestrel đóng port ngay lập tức, traffic đang bay tới sẽ bị 502.",
+			"interview_say": "Xử lý bằng Graceful Shutdown (ShutdownTimeout) kết hợp lifecycle preStop sleep vài giây để drain hết in-flight requests.",
+		},
 	],
 	"deeps": [
 		{
@@ -253,6 +296,7 @@ SPEC = {
 		{"id": "dnq5", "q": "Từ khoá `await` trong C# thực chất làm gì khi gọi I/O (như gọi DB)?", "options": ["Giải phóng Thread hiện tại về ThreadPool trong lúc chờ I/O hoàn tất", "Tạo ngay 1 OS Thread mới để chạy song song", "Khoá CPU 100% ở vòng lặp while", "Chuyển code sang chạy trên GPU"], "answer": 0, "explain": "Async I/O không tạo thread mới mà trả thread về pool nhờ IOCP/epoll, giúp phục vụ hàng nghìn kết nối đồng thời."},
 		{"id": "dnq6", "q": "Trong ASP.NET Core, thứ tự chuẩn của bộ 3 Middleware bảo mật là gì?", "options": ["UseRouting -> UseAuthentication -> UseAuthorization", "UseAuthorization -> UseAuthentication -> UseRouting", "UseAuthentication -> UseRouting -> UseExceptionHandler", "Thứ tự nào cũng được vì DI tự sắp xếp"], "answer": 0, "explain": "Routing xác định endpoint, Authentication xác định danh tính User, Authorization mới kiểm tra quyền truy cập endpoint đó."},
 		{"id": "dnq7", "q": "Khi muốn dùng Global Exception Handling chuẩn .NET 8+ trả về RFC ProblemDetails, ta implement interface nào?", "options": ["IExceptionHandler kết hợp AddProblemDetails()", "IDisposable", "IHostedService", "IActionFilter bắt buộc ở mọi Controller"], "answer": 0, "explain": "IExceptionHandler.TryHandleAsync() chạy ở middleware đầu pipeline, bắt mọi unhandled exception gọn gàng."},
+		{"id": "dnq8", "q": "Công cụ nào của .NET CLI dùng để chụp ảnh heap tìm nguyên nhân Memory Leak nhẹ nhất trên production?", "options": ["dotnet-gcdump collect", "dotnet build --release", "dotnet ef migrations add", "Console.WriteLine(GC.GetTotalMemory)"], "answer": 0, "explain": "dotnet-gcdump tạo file dump rất nhỏ chỉ chứa đồ thị tham chiếu object (GC Roots) để tìm leak mà không làm treo app lâu như full dump."},
 	],
 	"interviews": [
 		{
@@ -282,6 +326,15 @@ SPEC = {
 			],
 			"model_answer": "Pipeline chạy theo mô hình ống lồng nhau (FIFO lúc vào, LIFO lúc ra): đặt UseExceptionHandler ở đầu tiên để bắt mọi lỗi, tiếp theo là Routing -> CORS -> Authentication -> Authorization -> RateLimiter -> Endpoints. Với lỗi toàn cục dùng IExceptionHandler (.NET 8+) kết hợp AddProblemDetails() để trả JSON chuẩn kèm traceId, không lộ stack trace.",
 		},
+		{
+			"q": "Khi service .NET trên production bị tăng RAM liên tục (Memory Leak) hoặc treo ThreadPool, bạn dùng công cụ và quy trình gì để điều tra?",
+			"rubric": [
+				("Dùng dotnet-counters kiểm tra metrics realtime", ["dotnet-counters", "threadpool", "queue", "gen 2", "loh"]),
+				("Dùng dotnet-gcdump / dotnet-dump / dotnet-trace", ["dotnet-gcdump", "dotnet-dump", "dotnet-trace", "gc root"]),
+				("Nguyên nhân phổ biến (.Result, event/timer/DbContext/LOH)", [".result", ".wait", "dispose", "event", "loh", "static", "cache"]),
+			],
+			"model_answer": "1) Chạy `dotnet-counters monitor` xem `threadpool-queue-length` (nếu tăng -> ThreadPool starvation do `.Result`/`.Wait()`, dùng `dotnet-trace` bắt stack) và `gen-2-gc-count`/`loh-size`. 2) Nếu RAM tăng không hạ, chạy `dotnet-gcdump collect` soi GC Root xem event handler, `CancellationTokenSource`, static collection hoặc `IMemoryCache` thiếu SizeLimit nào đang giữ object.",
+		},
 	],
 	"facts": [
 		{"kind": "FACT", "title": "String là Immutable — nối chuỗi tạo rác Gen 0", "body": "Mỗi lần cộng string trong vòng lặp tạo 1 object mới trên Heap. Với >5–10 lần nối, dùng StringBuilder hoặc string.Create().", "tip": "Trên hot path parsing, dùng ReadOnlySpan<char> thay cho .Split() và .Substring() để 0-alloc."},
@@ -290,5 +343,7 @@ SPEC = {
 		{"kind": "TIP", "title": "throw vs throw ex trong catch", "body": "'throw ex;' xoá sạch stack trace gốc từ dòng gây lỗi, khiến debug production mù tịt; 'throw;' giữ nguyên stack trace ban đầu.", "tip": "Luôn viết 'throw;' khi ném lại exception, và dùng ExceptionDispatchInfo nếu cần ném lại cross-thread."},
 		{"kind": "FACT", "title": "Boxing biến Value Type thành Heap Allocation", "body": "Ép int/struct sang object hoặc interface (như truyền int vào string.Format(object)) tạo bản sao trên Heap và tăng GC.", "tip": "Dùng Generics <T> hoặc StringInterpolation hiện đại ($'...') trong .NET 6+ (DefaultInterpolatedStringHandler) để tránh boxing."},
 		{"kind": "TIP", "title": "EF Core Compiled Queries cho hot path", "body": "Mỗi lần chạy LINQ bình thường EF Core phải dịch Expression Tree sang SQL (tốn CPU). EF.CompileAsyncQuery biên dịch sẵn kế hoạch dịch 1 lần duy nhất.", "tip": "Với query chạy hàng nghìn lần/giây, EF.CompileAsyncQuery giúp giảm đáng kể CPU app server."},
+		{"kind": "FACT", "title": "Task.WhenAll vs Parallel.ForEachAsync", "body": "Task.WhenAll hay dùng để chờ vài tác vụ I/O khác nhau chạy song song; nhưng nếu chạy cho 10.000 item sẽ nổ socket/DB connection! `Parallel.ForEachAsync` có sẵn `MaxDegreeOfParallelism` giới hạn độ song song an toàn.", "tip": "Luôn giới hạn concurrency bằng `Parallel.ForEachAsync` (hoặc `SemaphoreSlim`) khi fan-out tới DB/HTTP ngoài."},
+		{"kind": "TIP", "title": "POH (Pinned Object Heap) từ .NET 5+", "body": "Mảng buffer cố định cho I/O/interop nếu pin ở Gen 0 sẽ cản trở GC compact. `GC.AllocateArray<byte>(n, pinned: true)` cấp phát thẳng vào POH riêng biệt, giúp GC làm việc cực mượt.", "tip": "Nhắc tới POH + ArrayPool<T> khi phỏng vấn về I/O hiệu năng cao."},
 	],
 }
