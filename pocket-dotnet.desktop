@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=.NET
+Comment=.NET & C# Interview & Mastery
+Exec=/usr/local/bin/pocket-dotnet
+Terminal=false
+Categories=Education;Development;

@@ -1,0 +1,294 @@
+"""Curriculum & interview bank for pocket-dotnet (Basic -> Mid -> Advanced)."""
+
+SPEC = {
+	"app_id": "pocket-dotnet",
+	"title": ".NET & C# Mastery",
+	"tagline": "Cơ bản -> Memory/Async/DI/EF -> High-Perf & Phỏng vấn thực chiến",
+	"lessons": [
+		{
+			"id": "dn_pipeline",
+			"level": "basic",
+			"title": "Middleware, Request Pipeline & Short-Circuiting",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "Mô hình Ống lồng nhau (Russian Doll / Onion Pipeline)",
+					"body": "Mỗi HTTP Request đi qua chuỗi Middleware theo thứ tự đăng ký trong Program.cs (Request đi vào -> xử lý -> gọi await next() -> đi tiếp -> Response quay ngược trở ra). Dùng Use() để nối tiếp, Run() cho terminal middleware (dừng pipeline), Map() để rẽ nhánh.",
+					"diagram": (
+						"Request ──▶ [ExceptionHandler]\n"
+						"              ├──▶ [Routing / CORS]\n"
+						"              │      ├──▶ [Auth -> Authz]\n"
+						"              │      │      └──▶ [Endpoint]\n"
+						"Response ◀────┴──────┴──────────────────┘"
+					),
+					"code": "app.UseExceptionHandler();\napp.UseHttpsRedirection();\napp.UseRouting();\napp.UseCors();\napp.UseAuthentication();\napp.UseAuthorization();\napp.UseRateLimiter();\napp.MapControllers();",
+					"fact": "Thứ tự sai 1 dòng là chết: đặt UseAuthorization() trước UseAuthentication() -> mọi request 401/403 dù token hợp lệ!",
+					"takeaway": "Middleware chạy theo thứ tự FIFO lúc vào và LIFO lúc ra; luôn đặt ExceptionHandler ở đầu và Auth đúng cặp Authentication -> Authorization.",
+				},
+				{
+					"tag": "Thực tế",
+					"heading": "Short-circuiting & Custom Middleware (IMiddleware vs Convention)",
+					"body": "Short-circuiting là middleware tự trả response (vd: RateLimit 429, Cache hit, Auth 401) mà KHÔNG gọi `await next()`, giúp tiết kiệm CPU phía sau. Custom middleware theo convention được khởi tạo như Singleton (nên không inject Scoped qua constructor, phải truyền vào `InvokeAsync(HttpContext ctx, AppDbContext db)`!).",
+					"fact": "Nếu muốn inject Scoped service thẳng vào constructor của Middleware, hãy implement interface `IMiddleware` và đăng ký Scoped vào DI.",
+					"takeaway": "Convention middleware có lifetime Singleton -> inject Scoped vào InvokeAsync; hoặc dùng IMiddleware.",
+				},
+			],
+		},
+		{
+			"id": "dn_ex",
+			"level": "mid",
+			"title": "Global Exception Handler (.NET 8 IExceptionHandler) & ProblemDetails",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "Thay try-catch lặp lại bằng Pipeline Exception Handler",
+					"body": "Thay vì bọc try-catch ở mọi Controller, đặt Global Exception Handler ở đầu pipeline để bắt mọi lỗi chưa xử lý, log đầy đủ correlationId/traceId và trả về JSON chuẩn RFC 9457 (ProblemDetails) không lộ stack trace ra ngoài.",
+					"code": "builder.Services.AddExceptionHandler<GlobalExceptionHandler>();\nbuilder.Services.AddProblemDetails();\n// Trong GlobalExceptionHandler : IExceptionHandler\npublic async ValueTask<bool> TryHandleAsync(HttpContext ctx, Exception ex, CancellationToken ct)",
+					"fact": "Từ .NET 8, có thể chuỗi nhiều `IExceptionHandler` (vd: ValidationExceptionHandler -> NotFoundHandler -> FallbackHandler); handler nào trả `true` sẽ dừng chuỗi.",
+					"takeaway": "Dùng IExceptionHandler + AddProblemDetails() để chuẩn hoá lỗi HTTP 400/404/409/500 sạch sẽ và dễ debug bằng traceId.",
+				},
+			],
+		},
+		{
+			"id": "dn_options",
+			"level": "mid",
+			"title": "Options Pattern (IOptions vs Snapshot vs Monitor) & Caching",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "Chọn đúng IOptions / IOptionsSnapshot / IOptionsMonitor",
+					"body": "1) IOptions<T>: Singleton, đọc 1 lần lúc start (nhanh nhất, không reload khi appsettings.json đổi). 2) IOptionsSnapshot<T>: Scoped, tự đọc lại mỗi HTTP request. 3) IOptionsMonitor<T>: Singleton nhưng theo dõi thay đổi real-time (`CurrentValue` + `OnChange`) — dùng được trong BackgroundService!",
+					"code": "builder.Services.AddOptions<JwtOpts>().BindConfiguration(\"Jwt\").ValidateDataAnnotations().ValidateOnStart();",
+					"fact": "Luôn thêm `.ValidateOnStart()` để app báo lỗi NGAY LÚC KHỞI ĐỘNG nếu thiếu config quan trọng, thay vì chạy tới lúc khách gọi mới sập!",
+					"takeaway": "ValidateOnStart() bắt thiếu config sớm; IOptionsMonitor dùng trong Singleton/Worker cần reload nóng.",
+				},
+				{
+					"tag": "Nâng cao",
+					"heading": "IMemoryCache vs IDistributedCache vs HybridCache (.NET 9)",
+					"body": "IMemoryCache lưu trên RAM từng instance (nhanh nhất, nhưng lệch cache giữa nhiều pod). IDistributedCache (Redis) dùng chung nhiều pod nhưng cần serialize. HybridCache kết hợp cả L1 (RAM) + L2 (Redis) và tự chống Cache Stampede (chỉ 1 request chui xuống DB khi cache miss đồng loạt!).",
+					"takeaway": "HybridCache giải quyết gọn cả 2 bài toán: tốc độ L1 RAM + đồng bộ L2 Redis + Stampede protection.",
+				},
+			],
+		},
+		{
+			"id": "dn_mem",
+			"level": "basic",
+			"title": "CLR, JIT/PGO, Stack vs Heap, Span<T> & GC",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "Code C# chạy thế nào? IL -> Tiered JIT + Dynamic PGO",
+					"body": "C# biên dịch ra IL (Intermediate Language). Lúc chạy, CLR dùng Tiered JIT: lần đầu compile nhanh (Tier 0), hàm nào chạy nóng (hot path) được tối ưu lại bằng Dynamic PGO (Tier 1) dựa trên dữ liệu thực tế. NativeAOT bỏ qua JIT, compile thẳng ra mã máy.",
+					"takeaway": ".NET hiện đại đạt hiệu năng rất cao nhờ Tiered JIT + Dynamic PGO (hoặc NativeAOT cho cold-start nhanh).",
+				},
+				{
+					"tag": "Bản chất",
+					"heading": "Gen 0/1/2, LOH (>=85KB) & Zero-Allocation với Span<T>",
+					"body": "Reference type (class) nằm trên Managed Heap do GC quản lý: Gen 0 (ngắn hạn, thu hồi rất nhanh), Gen 1, Gen 2 (sống lâu), và LOH (object >= 85KB, ít compact nên dễ phân mảnh). Span<T> là ref struct trỏ thẳng vào lát cắt memory (stack/heap) không cấp phát mới!",
+					"diagram": (
+						"Managed Heap:\n"
+						" [Gen 0: mới, nhanh] -> [Gen 1] -> [Gen 2: sống lâu]\n"
+						" [LOH >= 85KB: mảng lớn, dễ phân mảnh]\n\n"
+						"Span<T> (Stack-only ref struct): 0 Heap alloc!"
+					),
+					"code": "ReadOnlySpan<char> part = line.AsSpan().Slice(0, 5); // 0 bytes allocated!",
+					"takeaway": "Dùng Span<T>/ArrayPool<T> để giảm áp lực GC trên hot path thay vì Substring/new byte[] liên tục.",
+				},
+			],
+		},
+		{
+			"id": "dn_async",
+			"level": "mid",
+			"title": "Async/Await State Machine, Task vs ValueTask & Deadlock",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "Async KHÔNG tự tạo Thread mới — nó trả Thread về Pool khi chờ I/O",
+					"body": "Compiler biến hàm async thành State Machine. Khi gặp `await` I/O (DB, HTTP), thread hiện tại được trả về ThreadPool để phục vụ request khác; khi I/O xong qua IOCP/epoll, ThreadPool nhận callback chạy tiếp phần sau await.",
+					"takeaway": "Async tăng throughput (khả năng chịu tải I/O), KHÔNG làm 1 phép tính CPU chạy nhanh hơn.",
+				},
+				{
+					"tag": "Bẫy",
+					"heading": "ThreadPool Starvation & Sync-over-Async (.Result / .Wait())",
+					"body": "Gọi `.Result` hoặc `.Wait()` chặn cứng 1 ThreadPool thread để chờ Task khác (cũng cần ThreadPool thread hoàn thành) -> gây Deadlock (trên context cũ) hoặc ThreadPool Starvation (server CPU thấp nhưng toàn bộ API treo cứng dưới tải!). Dùng `ValueTask<T>` khi hot path thường trả kết quả đồng bộ (như cache hit).",
+					"diagram": (
+						"[Req] -> Thread #1 -> await DbQueryAsync()\n"
+						"              │ (Thread #1 trả về ThreadPool!)\n"
+						"         [DB đang xử lý I/O]\n"
+						"              │ (IOCP báo xong)\n"
+						"         Thread #4 chạy tiếp phần sau await"
+					),
+					"code": "// Cấm: var x = GetUserAsync().Result;\n// Chuẩn: var x = await GetUserAsync(ct);",
+					"takeaway": "Async all the way down; luôn truyền CancellationToken và tuyệt đối tránh .Result/.Wait().",
+				},
+			],
+		},
+		{
+			"id": "dn_di",
+			"level": "mid",
+			"title": "DI Lifetimes & Bẫy Captive Dependency",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "Transient vs Scoped vs Singleton",
+					"body": "Transient: tạo mới mỗi lần inject. Scoped: 1 instance dùng chung trong suốt 1 HTTP request (chuẩn cho DbContext). Singleton: sống suốt vòng đời app.",
+					"takeaway": "DbContext luôn đăng ký Scoped; service nhẹ stateless có thể Transient/Singleton.",
+				},
+				{
+					"tag": "Bẫy",
+					"heading": "Captive Dependency — Lỗi chết người khi inject Scoped vào Singleton",
+					"body": "Nếu Singleton giữ tham chiếu tới Scoped service (như DbContext), Scoped service đó bị 'bắt làm tù binh' sống mãi theo Singleton -> rò rỉ bộ nhớ, dữ liệu cũ, và lỗi concurrency DbContext! ASP.NET Core bật ValidateScopes=true ở Development để bắt ngay lỗi này.",
+					"diagram": (
+						"SAI (Captive): [Singleton] ──▶ [Scoped DbContext]\n"
+						"               (DbContext sống mãi -> Memory Leak!)\n\n"
+						"ĐÚNG: [Singleton] ──▶ [IServiceScopeFactory]\n"
+						"                         └─▶ CreateAsyncScope()"
+					),
+					"code": "// Khi Singleton cần Scoped -> inject IServiceScopeFactory:\nusing var scope = _scopeFactory.CreateScope();",
+					"takeaway": "Singleton không bao giờ nhận trực tiếp Scoped; hãy dùng IServiceScopeFactory.",
+				},
+			],
+		},
+		{
+			"id": "dn_ef",
+			"level": "mid",
+			"title": "EF Core, IQueryable vs IEnumerable & Tối ưu N+1",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "IQueryable dịch sang SQL; IEnumerable lọc trên RAM!",
+					"body": "IQueryable giữ Expression Tree để EF Core dịch thành câu SQL `WHERE/TOP` chạy ở DB. Nếu lỡ gọi `.ToList()` hoặc ép về `IEnumerable` quá sớm, toàn bộ bảng bị kéo về RAM app rồi mới lọc!",
+					"code": "var users = await db.Users.AsNoTracking()\n  .Where(u => u.IsActive)\n  .Select(u => new UserDto(u.Id, u.Name))\n  .ToListAsync(ct);",
+					"takeaway": "Query chỉ đọc dùng AsNoTracking() + Select() projection; tránh Include quá sâu gây Cartesian Explosion (hoặc dùng AsSplitQuery()).",
+				},
+			],
+		},
+		{
+			"id": "dn_perf",
+			"level": "adv",
+			"title": "High-Performance: Channel<T>, IHttpClientFactory & Polly",
+			"steps": [
+				{
+					"tag": "Nâng cao",
+					"heading": "Socket Exhaustion & Stale DNS với HttpClient",
+					"body": "Tạo `new HttpClient()` mỗi request gây cạn kiệt TCP socket (TIME_WAIT). Dùng 1 `static HttpClient` mãi thì không cập nhật DNS khi IP đổi. Giải pháp chuẩn: `IHttpClientFactory` (hoặc `SocketsHttpHandler` với `PooledConnectionLifetime`) vừa tái sử dụng connection vừa xoay DNS định kỳ!",
+					"takeaway": "Luôn dùng IHttpClientFactory (Typed/Named Client) kết hợp Polly Retry/Circuit Breaker/Timeout.",
+				},
+				{
+					"tag": "Nâng cao",
+					"heading": "Producer/Consumer tốc độ cao với System.Threading.Channels",
+					"body": "`Channel<T>` là hàng đợi async lock-free hiện đại thay cho `BlockingCollection`, hỗ trợ `BoundedChannelOptions` (backpressure khi consumer chậm hơn producer) để bảo vệ RAM.",
+					"code": "var ch = Channel.CreateBounded<Job>(new BoundedChannelOptions(1000) { FullMode = BoundedChannelFullMode.Wait });",
+					"takeaway": "Dùng Bounded Channel<T> cho background worker pipeline trong .NET thay vì BlockingCollection.",
+				},
+			],
+		},
+	],
+	"shorts": [
+		{"id": "dns1", "title": "Captive Dependency", "core": "Singleton giữ Scoped service làm Scoped sống mãi như Singleton.", "analogy": "Khách thuê phòng theo ngày (Scoped) bị nhốt luôn vào hợp đồng trọn đời của chủ nhà (Singleton).", "one_liner": "Không inject Scoped (như DbContext) vào Singleton; hãy dùng IServiceScopeFactory."},
+		{"id": "dns2", "title": "ThreadPool Starvation", "core": ".Result/.Wait() khoá threadPool khiến mọi request khác xếp hàng chờ dù CPU 5%.", "analogy": "10 nhân viên phục vụ đứng khoanh tay chờ 10 món ăn chưa ra, không ai đi nhận đơn mới.", "one_liner": "Luôn await từ đầu tới cuối (async all the way), không dùng .Result/.Wait()."},
+		{"id": "dns3", "title": "IQueryable vs IEnumerable", "core": "IQueryable lọc ở DB (SQL); IEnumerable lọc trên RAM sau khi kéo dữ liệu về.", "analogy": "Nhờ kho chọn đúng 5 cuốn sách rồi giao vs chở cả 100.000 cuốn về nhà rồi tự tìm.", "one_liner": "Luôn giữ IQueryable tới sát lúc .ToListAsync(), kết hợp AsNoTracking() khi chỉ đọc."},
+		{"id": "dns4", "title": "HttpClient Socket Exhaustion", "core": "new HttpClient() liên tục làm kẹt socket ở trạng thái TIME_WAIT.", "analogy": "Mỗi cuộc gọi lại mua 1 SIM mới rồi vứt đi thay vì giữ thuê bao dùng chung.", "one_liner": "Dùng IHttpClientFactory để pool connection handler và tự refresh DNS."},
+		{"id": "dns5", "title": "Span<T> & Zero-Alloc", "core": "ref struct trỏ trực tiếp vào lát cắt bộ nhớ mà không cấp phát trên Heap.", "analogy": "Đặt thước kẻ lên trang sách gốc để đọc đoạn cần thiết thay vì photo ra tờ giấy mới.", "one_liner": "Span<T> loại bỏ cấp phát trung gian trên hot path, giảm gánh nặng cho GC Gen 0/LOH."},
+		{"id": "dns6", "title": "Middleware Order", "core": "Middleware chạy FIFO lúc vào, LIFO lúc ra; sai thứ tự sẽ hỏng Auth/CORS/Exception.", "analogy": "Dây chuyền kiểm tra an ninh sân bay: Soi vé (Auth) phải đứng trước Cổng lên máy bay (Authz).", "one_liner": "UseExceptionHandler đầu tiên -> Routing -> CORS -> Authentication -> Authorization -> Endpoints."},
+		{"id": "dns7", "title": "IOptionsSnapshot vs Monitor", "core": "Snapshot là Scoped (reload mỗi request); Monitor là Singleton (reload nóng qua OnChange).", "analogy": "Snapshot là tờ báo sáng đọc mỗi lượt; Monitor là bảng điện tử tự nhảy số ngay khi có tin.", "one_liner": "Dùng ValidateOnStart() kèm IOptionsMonitor nếu Singleton cần đọc config cập nhật nóng."},
+	],
+	"twists": [
+		{
+			"scenario": "Service ASP.NET Core trên production đột nhiên timeout hàng loạt khi traffic tăng, nhưng CPU chỉ 12% và RAM rất dư!",
+			"options": [
+				"ThreadPool Starvation do đâu đó gọi .Result/.Wait() (sync-over-async) làm cạn thread khả dụng",
+				"Garbage Collector đang chạy ở Gen 0 quá nhanh",
+				"Dùng Span<T> làm tràn Stack",
+				"Đăng ký quá nhiều Middleware logging",
+			],
+			"answer": 0,
+			"why": "Thread bị block đồng bộ khi chờ I/O nên CPU nhàn rỗi hoàn toàn, còn request mới phải xếp hàng chờ ThreadPool nhả thread chậm (hill-climbing 500ms/thread).",
+			"interview_say": "Triệu chứng kinh điển của ThreadPool starvation: kiểm tra bằng dotnet-counters / dump stack tìm .Result, .Wait() hoặc lock giữ lâu qua I/O.",
+		},
+		{
+			"scenario": "App chạy bình thường ở Dev nhưng lên Staging báo lỗi 'Cannot consume scoped service AppDbContext from singleton NotificationWorker'.",
+			"options": [
+				"Lỗi Captive Dependency; inject IServiceScopeFactory vào Singleton và tạo scope mỗi lần xử lý",
+				"Đổi AppDbContext thành Singleton là chạy ngay",
+				"Tắt ValidateScopes ở toàn bộ môi trường",
+				"Chuyển NotificationWorker sang kiểu struct",
+			],
+			"answer": 0,
+			"why": "Nếu đổi DbContext sang Singleton sẽ bị lỗi concurrency (DbContext không thread-safe) và stale ChangeTracker.",
+			"interview_say": "Dùng IServiceScopeFactory.CreateAsyncScope() bên trong BackgroundService/Singleton để tạo DbContext mới cho mỗi job.",
+		},
+		{
+			"scenario": "Một endpoint báo cáo chỉ trả về 20 dòng nhưng RAM server tăng vọt thêm 1.5GB mỗi lần có người gọi.",
+			"options": [
+				"Gọi .ToList() quá sớm hoặc nhận IEnumerable trước khi .Where/.Take, làm kéo cả bảng về RAM; plus quên AsNoTracking()",
+				"Dùng ValueTask thay vì Task",
+				"Dùng Record thay vì Class",
+				"Thiếu ConfigureAwait(false) trong Minimal API",
+			],
+			"answer": 0,
+			"why": "Lọc trên IEnumerable diễn ra ở client (LINQ to Objects) sau khi đã tải toàn bộ hàng triệu dòng vào RAM + EF ChangeTracker.",
+			"interview_say": "Kiểm tra lại kiểu trả về (giữ IQueryable trước ToListAsync), thêm AsNoTracking() và Select() projection chỉ lấy cột cần thiết.",
+		},
+	],
+	"deeps": [
+		{
+			"id": "dnd1",
+			"title": "Case Study: Tối ưu API .NET từ 450 RPS lên 12.000 RPS",
+			"sections": [
+				("1. Nút thắt ban đầu", "API dùng `new HttpClient()` mỗi request, EF Core query có `.Include()` 4 bảng kèm tracking mặc định, và một hàm helper gọi `.GetAwaiter().GetResult()`."),
+				("2. Gỡ 3 nút thắt", "1) Chuyển sang `IHttpClientFactory` + `Polly` hedging/timeout. 2) Chuyển EF Core sang `AsNoTracking()` + `Select()` projection (hoặc Dapper cho hot read). 3) Sửa toàn bộ sang `async/await` + `CancellationToken`."),
+				("3. Tối ưu bộ nhớ", "Thay `string.Split` và `byte[]` tạm trên hot path bằng `Span<char>` và `ArrayPool<byte>.Shared`, giảm 80% Gen 0/LOH allocations."),
+			],
+			"code": "await using var scope = _scopeFactory.CreateAsyncScope();\nvar db = scope.ServiceProvider.GetRequiredService<AppDbContext>();",
+			"qa_q": "Khi nào nên dùng Task<T> và khi nào dùng ValueTask<T>?",
+			"qa_a": "Mặc định dùng Task<T> vì an toàn (await nhiều lần, kết hợp Task.WhenAll dễ). Chỉ dùng ValueTask<T> ở hot path có tỷ lệ hoàn thành đồng bộ cao (vd: đọc Cache trúng 95% không cần cấp phát Task trên Heap).",
+		},
+	],
+	"quizzes": [
+		{"id": "dnq1", "q": "Điều gì xảy ra nếu inject một Scoped service (như DbContext) trực tiếp vào constructor của Singleton?", "options": ["Gây lỗi Captive Dependency (Scoped bị giữ sống suốt đời như Singleton)", "Tự động tạo DbContext mới mỗi request", "CLR chuyển Singleton thành Transient", "Không có ảnh hưởng gì"], "answer": 0, "explain": "Singleton chỉ được khởi tạo 1 lần nên nó giữ chặt instance Scoped đầu tiên mãi mãi. Hãy dùng IServiceScopeFactory."},
+		{"id": "dnq2", "q": "Khi nào nên dùng `AsNoTracking()` trong EF Core?", "options": ["Khi truy vấn chỉ để đọc/hiển thị dữ liệu (không UPDATE/DELETE)", "Khi cần Update entity ngay sau đó", "Khi muốn khoá bảng ở Serializable", "Chỉ dùng cho Stored Procedure"], "answer": 0, "explain": "AsNoTracking() bỏ qua bước lưu snapshot vào ChangeTracker, giúp nhanh hơn và tốn ít RAM hơn rõ rệt."},
+		{"id": "dnq3", "q": "Vì sao không nên tạo `new HttpClient()` cho mỗi HTTP request trong .NET?", "options": ["Gây cạn kiệt Socket (Socket Exhaustion ở trạng thái TIME_WAIT)", "HttpClient không hỗ trợ HTTPS", "HttpClient tự chặn thread chính", "HttpClient không hỗ trợ JSON"], "answer": 0, "explain": "Mỗi instance HttpClient tạo handler/socket pool riêng; đóng xong OS vẫn giữ TIME_WAIT nhiều phút. Dùng IHttpClientFactory."},
+		{"id": "dnq4", "q": "Trong .NET GC, một object có kích thước >= 85.000 bytes sẽ được đưa vào vùng nào?", "options": ["LOH (Large Object Heap)", "Stack", "Gen 0", "ThreadPool"], "answer": 0, "explain": "Large Object Heap ít được compact hơn Gen 0/1 nên tạo mảng lớn liên tục dễ gây phân mảnh bộ nhớ; nên dùng ArrayPool<T>."},
+		{"id": "dnq5", "q": "Từ khoá `await` trong C# thực chất làm gì khi gọi I/O (như gọi DB)?", "options": ["Giải phóng Thread hiện tại về ThreadPool trong lúc chờ I/O hoàn tất", "Tạo ngay 1 OS Thread mới để chạy song song", "Khoá CPU 100% ở vòng lặp while", "Chuyển code sang chạy trên GPU"], "answer": 0, "explain": "Async I/O không tạo thread mới mà trả thread về pool nhờ IOCP/epoll, giúp phục vụ hàng nghìn kết nối đồng thời."},
+		{"id": "dnq6", "q": "Trong ASP.NET Core, thứ tự chuẩn của bộ 3 Middleware bảo mật là gì?", "options": ["UseRouting -> UseAuthentication -> UseAuthorization", "UseAuthorization -> UseAuthentication -> UseRouting", "UseAuthentication -> UseRouting -> UseExceptionHandler", "Thứ tự nào cũng được vì DI tự sắp xếp"], "answer": 0, "explain": "Routing xác định endpoint, Authentication xác định danh tính User, Authorization mới kiểm tra quyền truy cập endpoint đó."},
+		{"id": "dnq7", "q": "Khi muốn dùng Global Exception Handling chuẩn .NET 8+ trả về RFC ProblemDetails, ta implement interface nào?", "options": ["IExceptionHandler kết hợp AddProblemDetails()", "IDisposable", "IHostedService", "IActionFilter bắt buộc ở mọi Controller"], "answer": 0, "explain": "IExceptionHandler.TryHandleAsync() chạy ở middleware đầu pipeline, bắt mọi unhandled exception gọn gàng."},
+	],
+	"interviews": [
+		{
+			"q": "Giải thích lỗi Captive Dependency trong ASP.NET Core DI và cách xử lý khi một Singleton (ví dụ BackgroundService) cần dùng DbContext?",
+			"rubric": [
+				("Định nghĩa Captive Dependency (Singleton giữ Scoped)", ["captive", "singleton", "scoped", "giữ", "sống mãi"]),
+				("Hậu quả (rò rỉ RAM / lỗi thread-safe DbContext)", ["thread", "leak", "rò rỉ", "concurrency", "stale", "dbcontext"]),
+				("Cách sửa: IServiceScopeFactory.CreateScope()", ["iservicescopefactory", "createscope", "createasyncscope", "scope"]),
+			],
+			"model_answer": "Captive Dependency xảy ra khi một service vòng đời dài (Singleton) inject trực tiếp một service vòng đời ngắn (Scoped như DbContext), làm DbContext bị giữ sống mãi gây lỗi concurrency và memory leak. Cách chuẩn là inject IServiceScopeFactory vào Singleton/BackgroundService và gọi CreateScope()/CreateAsyncScope() mỗi lần xử lý.",
+		},
+		{
+			"q": "Tại sao nói `async/await` giúp tăng khả năng chịu tải (scalability) của Web API chứ không làm 1 tác vụ CPU nhanh hơn?",
+			"rubric": [
+				("Trả Thread về ThreadPool khi chờ I/O", ["threadpool", "thread", "trả", "giải phóng", "i/o", "iocp"]),
+				("Phân biệt I/O-bound vs CPU-bound", ["i/o", "cpu", "state machine", "throughput"]),
+				("Tránh .Result / .Wait() gây ThreadPool starvation", [".result", ".wait", "starvation", "deadlock"]),
+			],
+			"model_answer": "Với tác vụ I/O-bound (DB, HTTP), await biên dịch thành State Machine và trả Thread hiện tại về ThreadPool trong lúc chờ phần cứng/mạng, nhờ đó ít thread vẫn phục vụ được hàng nghìn request đồng thời. Với CPU-bound, await không làm tính toán nhanh hơn. Cần tránh .Result/.Wait() vì sẽ block thread gây ThreadPool Starvation.",
+		},
+		{
+			"q": "Trình bày cách thiết kế Middleware Pipeline & Global Exception Handling chuẩn trong ASP.NET Core?",
+			"rubric": [
+				("Thứ tự Pipeline (ExceptionHandler -> Routing -> Auth -> Authz -> Endpoints)", ["exception", "routing", "authentication", "authorization", "thứ tự", "fifo"]),
+				("Short-circuit & Convention Middleware là Singleton", ["short-circuit", "singleton", "imiddleware", "invokeasync", "next"]),
+				("IExceptionHandler (.NET 8) + ProblemDetails + traceId", ["iexceptionhandler", "problemdetails", "traceid", "rfc"]),
+			],
+			"model_answer": "Pipeline chạy theo mô hình ống lồng nhau (FIFO lúc vào, LIFO lúc ra): đặt UseExceptionHandler ở đầu tiên để bắt mọi lỗi, tiếp theo là Routing -> CORS -> Authentication -> Authorization -> RateLimiter -> Endpoints. Với lỗi toàn cục dùng IExceptionHandler (.NET 8+) kết hợp AddProblemDetails() để trả JSON chuẩn kèm traceId, không lộ stack trace.",
+		},
+	],
+	"facts": [
+		{"kind": "FACT", "title": "String là Immutable — nối chuỗi tạo rác Gen 0", "body": "Mỗi lần cộng string trong vòng lặp tạo 1 object mới trên Heap. Với >5–10 lần nối, dùng StringBuilder hoặc string.Create().", "tip": "Trên hot path parsing, dùng ReadOnlySpan<char> thay cho .Split() và .Substring() để 0-alloc."},
+		{"kind": "TIP", "title": "Đừng dùng async void (trừ Event Handler)", "body": "async void không trả về Task nên người gọi không await được và mọi Exception ném ra sẽ làm sập luôn toàn bộ process!", "tip": "Luôn trả về Task hoặc ValueTask; nếu cần fire-and-forget an toàn, đẩy vào Channel<T> + BackgroundService."},
+		{"kind": "FACT", "title": "ConcurrentDictionary.GetOrAdd có thể chạy factory 2 lần!", "body": "Nếu 2 thread cùng gọi GetOrAdd với 1 key chưa có, valueFactory có thể chạy song song ở cả 2 thread (chỉ 1 kết quả được lưu).", "tip": "Nếu tạo resource đắt tiền (connection/lock), bọc value bằng Lazy<T> bên trong ConcurrentDictionary."},
+		{"kind": "TIP", "title": "throw vs throw ex trong catch", "body": "'throw ex;' xoá sạch stack trace gốc từ dòng gây lỗi, khiến debug production mù tịt; 'throw;' giữ nguyên stack trace ban đầu.", "tip": "Luôn viết 'throw;' khi ném lại exception, và dùng ExceptionDispatchInfo nếu cần ném lại cross-thread."},
+		{"kind": "FACT", "title": "Boxing biến Value Type thành Heap Allocation", "body": "Ép int/struct sang object hoặc interface (như truyền int vào string.Format(object)) tạo bản sao trên Heap và tăng GC.", "tip": "Dùng Generics <T> hoặc StringInterpolation hiện đại ($'...') trong .NET 6+ (DefaultInterpolatedStringHandler) để tránh boxing."},
+		{"kind": "TIP", "title": "EF Core Compiled Queries cho hot path", "body": "Mỗi lần chạy LINQ bình thường EF Core phải dịch Expression Tree sang SQL (tốn CPU). EF.CompileAsyncQuery biên dịch sẵn kế hoạch dịch 1 lần duy nhất.", "tip": "Với query chạy hàng nghìn lần/giây, EF.CompileAsyncQuery giúp giảm đáng kể CPU app server."},
+	],
+}
