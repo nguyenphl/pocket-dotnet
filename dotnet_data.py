@@ -32,6 +32,12 @@ SPEC = {
 					"fact": "Nếu muốn inject Scoped service thẳng vào constructor của Middleware, hãy implement interface `IMiddleware` và đăng ký Scoped vào DI.",
 					"takeaway": "Convention middleware có lifetime Singleton -> inject Scoped vào InvokeAsync; hoặc dùng IMiddleware.",
 				},
+				{
+					"tag": "Why-Not",
+					"heading": "Hỏi ngược (MSA): Sao Order Service không gọi HTTP thẳng sang Payment, Inventory, Email cùng lúc?",
+					"body": "Gọi chuỗi HTTP đồng bộ làm nhân xác suất lỗi: chỉ cần Email Service chậm 5s -> toàn bộ Checkout treo 5s và chết dây chuyền (Cascading Failure).",
+					"takeaway": "Bước bắt buộc (thanh toán/giữ kho) gọi ngắn có Timeout + Circuit Breaker; tác vụ phụ đẩy qua Message Queue (Outbox + Inbox).",
+				},
 			],
 		},
 		{
@@ -121,6 +127,12 @@ SPEC = {
 					"code": "// Cấm: var x = GetUserAsync().Result;\n// Chuẩn: var x = await GetUserAsync(ct);",
 					"takeaway": "Async all the way down; luôn truyền CancellationToken và tuyệt đối tránh .Result/.Wait().",
 				},
+				{
+					"tag": "Why-Not",
+					"heading": "Hỏi ngược: Tại sao `async/await` không tạo luôn 1 OS Thread mới cho mỗi request?",
+					"body": "Mỗi OS Thread ngốn ~1MB Stack RAM và chi phí OS context switching rất lớn. 10.000 kết nối đồng thời = 10GB RAM chỉ cho Stack! Async trả Thread về ThreadPool qua IOCP/epoll nên vài chục thread phục vụ được hàng chục nghìn I/O request.",
+					"takeaway": "Async tối ưu cho I/O-bound scalability; CPU-bound nặng mới cần worker/Task.Run giới hạn.",
+				},
 			],
 		},
 		{
@@ -146,6 +158,12 @@ SPEC = {
 					),
 					"code": "// Khi Singleton cần Scoped -> inject IServiceScopeFactory:\nusing var scope = _scopeFactory.CreateScope();",
 					"takeaway": "Singleton không bao giờ nhận trực tiếp Scoped; hãy dùng IServiceScopeFactory.",
+				},
+				{
+					"tag": "Why-Not",
+					"heading": "Hỏi ngược: Sao không đăng ký mọi service là Transient (hoặc mọi thứ là Singleton)?",
+					"body": "`Transient` tạo rác Gen 0/1 liên tục và phá vỡ Unit of Work (2 chỗ trong cùng 1 request nhận 2 DbContext khác nhau). `Singleton` giữ `DbContext` gây Captive Dependency, memory leak và crash vì DbContext không thread-safe.",
+					"takeaway": "Stateless -> Singleton; Request state (DbContext) -> Scoped; Nhẹ ngắn -> Transient.",
 				},
 			],
 		},
@@ -180,6 +198,12 @@ SPEC = {
 					"body": "`Channel<T>` là hàng đợi async lock-free hiện đại thay cho `BlockingCollection`, hỗ trợ `BoundedChannelOptions` (backpressure khi consumer chậm hơn producer) để bảo vệ RAM.",
 					"code": "var ch = Channel.CreateBounded<Job>(new BoundedChannelOptions(1000) { FullMode = BoundedChannelFullMode.Wait });",
 					"takeaway": "Dùng Bounded Channel<T> cho background worker pipeline trong .NET thay vì BlockingCollection.",
+				},
+				{
+					"tag": "Why-Not",
+					"heading": "Hỏi ngược: Sao không `using (new HttpClient())` và không Retry ngay khi downstream lỗi?",
+					"body": "1) `Dispose()` HttpClient để lại socket ở `TIME_WAIT` 1–4 phút -> hết ephemeral ports (Socket Exhaustion). 2) Retry ngay lập tức khi service kia đang quá tải tạo Retry Storm (1.000 client x 3 = 3.000 RPS đánh sập luôn!).",
+					"takeaway": "Dùng IHttpClientFactory + Polly Exponential Backoff + Jitter + Circuit Breaker + DLQ cho MQ.",
 				},
 			],
 		},
