@@ -35,8 +35,13 @@ SPEC = {
 				{
 					"tag": "Why-Not",
 					"heading": "Hỏi ngược (MSA): Sao Order Service không gọi HTTP thẳng sang Payment, Inventory, Email cùng lúc?",
-					"body": "Gọi chuỗi HTTP đồng bộ làm nhân xác suất lỗi: chỉ cần Email Service chậm 5s -> toàn bộ Checkout treo 5s và chết dây chuyền (Cascading Failure).",
-					"takeaway": "Bước bắt buộc (thanh toán/giữ kho) gọi ngắn có Timeout + Circuit Breaker; tác vụ phụ đẩy qua Message Queue (Outbox + Inbox).",
+					"body": (
+						"1) Nhân xác suất lỗi & Cascading Failure: Nếu 4 service mỗi cái uptime 99.9%, gọi chuỗi đồng bộ làm xác suất thành công giảm xuống; chỉ cần Email Service treo 5 giây -> toàn bộ thread/connection của Order Service bị giữ 5 giây và chết dây chuyền.\n"
+						"2) Coupling & Thất bại nửa chừng: Payment trừ tiền xong nhưng Inventory timeout -> ai hoàn tiền? Bạn buộc phải tự viết logic bù trừ phức tạp trong API đồng bộ.\n"
+						"3) Không hấp thụ được Spike tải: Lúc Flash Sale 10.000 đơn/giây, gọi HTTP thẳng đánh sập DB của các service phía sau thay vì để Queue làm bộ đệm (load leveling)."
+					),
+					"fact": "Ngoại lệ: Bước cần phản hồi tức thì cho UI (vd: check tồn kho/giá ngay lúc bấm Thanh toán) vẫn gọi HTTP/gRPC đồng bộ với Timeout ngắn + Circuit Breaker; còn Email, Loyalty, Invoice, Analytics luôn đẩy qua Queue (Outbox + Inbox).",
+					"takeaway": "Tách rõ Synchronous (cần ngay cho UX, có Timeout/Breaker) và Asynchronous (MQ + Outbox/Inbox).",
 				},
 			],
 		},
@@ -130,8 +135,13 @@ SPEC = {
 				{
 					"tag": "Why-Not",
 					"heading": "Hỏi ngược: Tại sao `async/await` không tạo luôn 1 OS Thread mới cho mỗi request?",
-					"body": "Mỗi OS Thread ngốn ~1MB Stack RAM và chi phí OS context switching rất lớn. 10.000 kết nối đồng thời = 10GB RAM chỉ cho Stack! Async trả Thread về ThreadPool qua IOCP/epoll nên vài chục thread phục vụ được hàng chục nghìn I/O request.",
-					"takeaway": "Async tối ưu cho I/O-bound scalability; CPU-bound nặng mới cần worker/Task.Run giới hạn.",
+					"body": (
+						"1) Tốn RAM khổng lồ: Mỗi OS Thread mặc định cấp ~1MB Stack memory (cộng kernel thread structures). 10.000 kết nối đồng thời = ~10GB RAM chỉ để giữ Stack rỗng!\n"
+						"2) OS Context Switching đắt đỏ: CPU phải lưu/nạp thanh ghi, làm hỏng L1/L2 CPU cache mỗi lần chuyển qua lại giữa hàng nghìn thread -> hiệu năng tụt thảm.\n"
+						"3) Cơ chế thật của `await`: Khi chờ I/O (DB/Socket), OS dùng IOCP (Windows) hoặc epoll (Linux) để theo dõi hoàn tất ở tầng kernel mà KHÔNG cần thread đứng chờ. Thread được trả về ThreadPool phục vụ request khác."
+					),
+					"fact": "Ngoại lệ: Tác vụ thuần tính toán CPU nặng (nén ảnh, mã hoá, ML inference) không có I/O chờ -> `async` không giúp nhanh hơn, phải đẩy sang Background Queue / `Parallel.ForEachAsync` giới hạn số core.",
+					"takeaway": "Async tối ưu cho I/O-bound scalability (ít thread phục vụ nhiều connection); không làm phép tính CPU chạy nhanh hơn.",
 				},
 			],
 		},
@@ -162,8 +172,12 @@ SPEC = {
 				{
 					"tag": "Why-Not",
 					"heading": "Hỏi ngược: Sao không đăng ký mọi service là Transient (hoặc mọi thứ là Singleton)?",
-					"body": "`Transient` tạo rác Gen 0/1 liên tục và phá vỡ Unit of Work (2 chỗ trong cùng 1 request nhận 2 DbContext khác nhau). `Singleton` giữ `DbContext` gây Captive Dependency, memory leak và crash vì DbContext không thread-safe.",
-					"takeaway": "Stateless -> Singleton; Request state (DbContext) -> Scoped; Nhẹ ngắn -> Transient.",
+					"body": (
+						"1) Vì sao không toàn `Transient`: Mọi lần inject đều `new` instance mới -> tăng áp lực rác Gen 0/1 cho GC; tệ hơn là phá vỡ Unit of Work (Controller và Repository trong cùng 1 request nhận 2 `DbContext` khác nhau nên `SaveChanges` sót dữ liệu!).\n"
+						"2) Vì sao không toàn `Singleton`: `DbContext` giữ ChangeTracker và kết nối DB — nó KHÔNG thread-safe. Nếu `Singleton` giữ `DbContext` (Captive Dependency) thì 2 HTTP request chạy song song sẽ đụng độ ném `InvalidOperationException` và rò rỉ RAM vô hạn."
+					),
+					"fact": "Ngoại lệ: Trong `BackgroundService` (vốn là Singleton), nếu cần dùng EF Core thì inject `IServiceScopeFactory` hoặc `IDbContextFactory<AppDbContext>` để tạo DbContext ngắn hạn cho từng job.",
+					"takeaway": "Stateless -> Singleton; Request state (DbContext/UnitOfWork) -> Scoped; Nhẹ ngắn độc lập -> Transient.",
 				},
 			],
 		},
@@ -202,8 +216,13 @@ SPEC = {
 				{
 					"tag": "Why-Not",
 					"heading": "Hỏi ngược: Sao không `using (new HttpClient())` và không Retry ngay khi downstream lỗi?",
-					"body": "1) `Dispose()` HttpClient để lại socket ở `TIME_WAIT` 1–4 phút -> hết ephemeral ports (Socket Exhaustion). 2) Retry ngay lập tức khi service kia đang quá tải tạo Retry Storm (1.000 client x 3 = 3.000 RPS đánh sập luôn!).",
-					"takeaway": "Dùng IHttpClientFactory + Polly Exponential Backoff + Jitter + Circuit Breaker + DLQ cho MQ.",
+					"body": (
+						"1) Socket Exhaustion (`TIME_WAIT`): Khi `Dispose()` `HttpClient`, kết nối TCP đóng lại nhưng OS giữ port ở trạng thái `TIME_WAIT` từ 1–4 phút để tránh gói tin trễ. Gọi vài trăm request/giây sẽ cạn sạch ~65.000 ephemeral ports -> nổ `SocketException`!\n"
+						"2) Stale DNS nếu dùng `static HttpClient`: Giữ 1 connection mở mãi thì khi Load Balancer/API đổi IP DNS, app vẫn gửi vào IP cũ -> dùng `IHttpClientFactory` (hoặc `PooledConnectionLifetime = 2m`) tự xoay DNS.\n"
+						"3) Retry Storm: Nếu 1.000 client thấy lỗi 503 mà retry NGAY 3 lần liên tiếp -> nhân tải lên 3.000 RPS đánh sập hẳn service đang hấp hối! Phải dùng Exponential Backoff + Jitter + Circuit Breaker."
+					),
+					"fact": "Ngoại lệ: Tuyệt đối KHÔNG retry các request ghi (POST/PATCH) không có `Idempotency-Key`, nếu không sẽ tạo trùng đơn hàng/trừ tiền 2 lần!",
+					"takeaway": "Dùng IHttpClientFactory + Polly (Exponential Backoff + Jitter + Circuit Breaker) + DLQ cho MQ.",
 				},
 			],
 		},
