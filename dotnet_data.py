@@ -424,9 +424,12 @@ SPEC = {
 		},
 		{
 			"tag": "Outbox/Inbox",
-			"q": "Trong .NET MSA (MassTransit / EF Core), tại sao cần cả Bus Outbox lẫn Inbox?",
-			"physics": "Nếu app `await db.SaveChangesAsync()` rồi mới `await publishEndpoint.Publish(...)`, app có thể crash đúng giữa 2 dòng -> mất event (Dual-Write). Ở chiều ngược lại, Broker gửi lại message gây chạy handler 2 lần.",
-			"senior": "Bật EF Core Outbox (`AddEntityFrameworkOutbox`): lưu `OutboxMessage` chung transaction với nghiệp vụ; bật Inbox ở Consumer (`InboxState`) để loại trùng theo `MessageId`.",
+			"q": "Trong .NET MSA, EF Core có sẵn Outbox không và tại sao cần cả Outbox lẫn Inbox?",
+			"physics": (
+				"1) EF Core **KHÔNG có sẵn Outbox built-in**. Nếu app tự gọi `await db.SaveChangesAsync()` rồi mới `await publishEndpoint.Publish(...)`, app có thể crash đúng giữa 2 dòng -> mất event (Dual-Write).\n"
+				"2) Ở chiều ngược lại, Broker đảm bảo At-Least-Once nên có thể gửi trùng message -> Consumer chạy handler 2 lần (trừ tiền 2 lần!)."
+			),
+			"senior": "Dùng thư viện **MassTransit** (`MassTransit.EntityFrameworkCoreIntegration` với `cfg.AddEntityFrameworkOutbox<AppDbContext>(o => o.UseBusOutbox())`), **DotNetCore.CAP**, hoặc tự tạo bảng `OutboxMessages` chung transaction + `BackgroundService` / Debezium CDC; Consumer dùng bảng `InboxState` / Idempotency theo `MessageId`.",
 			"exception": "Event thông báo không quan trọng (realtime UI typing) không cần Outbox/Inbox.",
 		},
 		{
@@ -493,7 +496,7 @@ SPEC = {
 		},
 		{
 			"tag": "Memory/GC",
-			"q": "Tại sao không dùng `string +`, `.Substring()`, `[Logger]` bình thường trên hot path 10.000 RPS?",
+			"q": "Tại sao không dùng `string +`, `.Substring()`, `ILogger.LogInformation(...)` bình thường trên hot path 10.000 RPS?",
 			"physics": (
 				"1) String là Immutable: `.Split()` / `.Substring()` / `+` liên tục tạo hàng triệu object rác đẩy vào Gen 0 -> kích hoạt GC liên tục đốt CPU.\n"
 				"2) Mảng buffer/string >= 85.000 bytes rơi thẳng vào **LOH (Large Object Heap)** — LOH ít được compact nên dễ phân mảnh làm tăng vọt RAM tiến trình.\n"
@@ -521,6 +524,209 @@ SPEC = {
 			),
 			"senior": "Dùng `HybridCache` (.NET 9) hoặc `IDistributedCache` (Redis) kết hợp Single-flight lock (`SemaphoreSlim` theo key) + Pub/Sub invalidation để chỉ 1 request chui xuống DB nạp lại cache.",
 			"exception": "Dữ liệu tĩnh cực ít đổi (danh sách quốc gia, cấu hình chung) có thể cache ở `IMemoryCache` mỗi pod với TTL ngắn.",
+		},
+		{
+			"tag": "EF Core N+1",
+			"q": "Tại sao vòng lặp `foreach (var o in orders)` gọi query `GetItems(o.Id)` lại đánh sập DB dù mỗi query chỉ mất 2ms?",
+			"physics": (
+				"1) N+1 Query Problem: 500 đơn hàng = `1 + 500 = 501` network round-trips tới DB! Kể cả mỗi query chỉ tốn 2ms, tổng thời gian vẫn > 1 giây và chiếm nghẽn Connection Pool.\n"
+				"2) Nếu bật Lazy Loading (`UseLazyLoadingProxies()`), lỗi này xảy ra âm thầm ngay khi serializer JSON (System.Text.Json) đọc tới navigation property!"
+			),
+			"senior": "Tắt Lazy Loading; dùng `.Include()` / `.AsSplitQuery()` hoặc gom IDs rồi query 1 lần (`Where(x => orderIds.Contains(x.OrderId))`), tốt nhất là `.Select()` thẳng sang DTO.",
+			"exception": "Không ngoại lệ — luôn tránh N+1 trên mọi endpoint danh sách.",
+		},
+		{
+			"tag": "IQueryable Trap",
+			"q": "Tại sao gọi `.ToList()` hoặc ép kiểu `IEnumerable<T>` TRƯỚC `.Where()` lại là thảm hoạ bộ nhớ trong EF Core?",
+			"physics": (
+				"1) `IQueryable<T>` giữ cây biểu thức (Expression Tree) để EF Core dịch thành SQL `WHERE ...` chạy tại DB.\n"
+				"2) Khi bạn gọi `.ToList()`, `.AsEnumerable()` hoặc viết helper nhận `IEnumerable<Order>` rồi mới `.Where(x => x.UserId == 10)` -> EF Core chạy **`SELECT * FROM Orders` kéo toàn bộ 5 triệu dòng về RAM .NET** rồi mới lọc bằng C#!"
+			),
+			"senior": "Giữ nguyên `IQueryable<T>` trong suốt quá trình `.Where()/.OrderBy()/.Skip()/.Take()` và chỉ gọi `.ToListAsync(ct)` ở bước cuối cùng.",
+			"exception": "Khi dữ liệu đã chắc chắn lọc nhỏ (< vài trăm dòng) cần xử lý hàm C# phức tạp không dịch được sang SQL.",
+		},
+		{
+			"tag": "EF Bulk Update",
+			"q": "Tại sao cập nhật trạng thái 10.000 dòng không nên load `ToListAsync()` rồi `foreach` sửa + `SaveChangesAsync()`?",
+			"physics": (
+				"1) Load 10.000 entities vào `DbContext` buộc ChangeTracker cấp phát hàng chục MB RAM chụp snapshot.\n"
+				"2) `SaveChangesAsync()` sinh ra tới 10.000 lệnh `UPDATE` riêng lẻ -> chậm và giữ transaction/lock rất lâu."
+			),
+			"senior": "Dùng **`ExecuteUpdateAsync()` / `ExecuteDeleteAsync()`** (.NET 7+) để dịch thẳng thành 1 câu SQL `UPDATE ... WHERE ...` chạy tức thì ở DB mà không nạp entity vào RAM.",
+			"exception": "Khi bắt buộc phải kích hoạt Domain Events / EF Interceptor trên từng entity trong code C#.",
+		},
+		{
+			"tag": "CancellationToken",
+			"q": "Tại sao quên truyền `CancellationToken` xuống EF Core / `HttpClient` lại làm cạn tài nguyên server khi user bấm huỷ/F5?",
+			"physics": (
+				"1) Khi user đóng tab hoặc API Gateway timeout sau 5s, nếu endpoint không truyền `CancellationToken` xuống DB/HTTP -> SQL Server/Postgres **vẫn chạy nốt câu query nặng 30 giây** và giữ connection pool vô ích!\n"
+				"2) User bấm F5 liên tục 10 lần -> 10 query ma chạy song song đốt sạch CPU DB."
+			),
+			"senior": "Luôn nhận `CancellationToken ct` ở mọi Controller/Minimal API action và truyền xuyên suốt xuống `ToListAsync(ct)`, `SaveChangesAsync(ct)`, `HttpClient.SendAsync(..., ct)`.",
+			"exception": "Các thao tác commit tài chính đã đi qua điểm không thể quay đầu (nên dùng `CancellationToken.None` ở bước lưu kết quả cuối sau khi bên thứ 3 đã trừ tiền).",
+		},
+		{
+			"tag": "ConfigureAwait",
+			"q": "Tại sao trong ASP.NET Core hiện đại không cần rải `.ConfigureAwait(false)` khắp mọi dòng `await`?",
+			"physics": (
+				"1) Khác ASP.NET Framework cũ / WPF / WinForms, **ASP.NET Core không có `SynchronizationContext`** -> mọi `await` mặc định đã quay lại bất kỳ ThreadPool thread rảnh nào mà không cần `.ConfigureAwait(false)`.\n"
+				"2) Rải `.ConfigureAwait(false)` vào code API chỉ làm rối mắt."
+			),
+			"senior": "Bỏ qua `.ConfigureAwait(false)` trong code ASP.NET Core App/API; chỉ cần viết `.ConfigureAwait(false)` khi viết **Shared NuGet Library** có thể bị app Desktop/WinForms/ASP.NET cũ gọi.",
+			"exception": "Code thư viện dùng chung đa nền tảng (SDK/Client library).",
+		},
+		{
+			"tag": "TimeProvider",
+			"q": "Tại sao không dùng `DateTime.Now` ở backend mà nên dùng `DateTimeOffset.UtcNow` / `TimeProvider` (.NET 8+)?",
+			"physics": (
+				"1) `DateTime.Now` lấy múi giờ local của OS/Container (máy dev ở `+07:00`, container Docker/K8s chạy `UTC`) -> lệch 7 tiếng âm thầm và lỗi khi chuyển giờ mùa hè (DST).\n"
+				"2) Gọi cứng `DateTime.UtcNow` trong logic nghiệp vụ (hết hạn token, tính phạt trễ hạn) làm không thể unit test giả lập thời gian trôi qua."
+			),
+			"senior": "Lưu & tính toán mọi mốc thời gian bằng UTC (`DateTimeOffset.UtcNow`), và inject **`TimeProvider`** (.NET 8+) để unit test bằng `FakeTimeProvider` dễ dàng.",
+			"exception": "Khi hiển thị ra UI cho user mới convert sang múi giờ người dùng ở frontend/presentation.",
+		},
+		{
+			"tag": "Guid v7",
+			"q": "Tại sao dùng `Guid.NewGuid()` làm Primary Key trong DB lại chậm hơn `Guid.CreateVersion7()` (.NET 9)?",
+			"physics": (
+				"1) `Guid.NewGuid()` tạo **UUIDv4 ngẫu nhiên hoàn toàn** -> khi chèn vào Clustered Index / B-Tree (SQL Server, Postgres), mỗi dòng nhảy vào 1 trang ngẫu nhiên gây **Page Split**, phân mảnh index 50% và tràn WAL.\n"
+				"2) `Guid.CreateVersion7()` (.NET 9) đặt 48-bit timestamp tăng dần ở đầu nên chèn tuần tự vào cuối B-Tree!"
+			),
+			"senior": "Dùng `Guid.CreateVersion7()` (.NET 9+) hoặc thư viện `UUIDNext` / Sequential Guid nếu bắt buộc dùng UUID làm PK.",
+			"exception": "Khi cần ID hoàn toàn không đoán được thứ tự thời gian tạo ở URL công khai (nên dùng ID nội bộ + public opaque token).",
+		},
+		{
+			"tag": "Channel vs Blocking",
+			"q": "Tại sao làm Worker hàng đợi trong RAM nên dùng `Channel<T>` thay vì `BlockingCollection<T>`?",
+			"physics": (
+				"1) `BlockingCollection<T>.Take()` **block cứng 1 OS Thread** đứng chờ khi queue rỗng -> lãng phí ~1MB Stack RAM và chiếm slot ThreadPool.\n"
+				"2) `System.Threading.Channels.Channel<T>` hỗ trợ `await reader.ReadAsync(ct)` hoàn toàn bất đồng bộ (0 thread bị block khi rỗng) và hỗ trợ `BoundedChannelOptions` chặn OOM khi producer bơm quá nhanh!"
+			),
+			"senior": "Dùng `Channel.CreateBounded<T>(capacity)` kết hợp `BackgroundService` cho xử lý nền in-process (log batch, telemetry).",
+			"exception": "Tác vụ quan trọng không được phép mất khi Pod restart -> bắt buộc đẩy ra Message Broker (RabbitMQ/Kafka) hoặc Outbox, KHÔNG giữ chỉ trong RAM `Channel<T>`.",
+		},
+		{
+			"tag": "Async Lock",
+			"q": "Tại sao C# cấm `await` bên trong `lock (...)` và dùng `SemaphoreSlim(1, 1)` sai cách vẫn gây deadlock?",
+			"physics": (
+				"1) `lock (obj)` (`Monitor.Enter/Exit`) gắn chặt với **Thread ID** cụ thể. Sau `await`, code thường tiếp tục trên 1 Thread khác -> không thể nhả Monitor lock (nếu nhả sai thread sẽ crash) nên compiler C# cấm hẳn!\n"
+				"2) Dùng `SemaphoreSlim.WaitAsync()` mà quên đặt `Release()` trong **`finally`** -> chỉ cần 1 exception xảy ra là khóa chết vĩnh viễn toàn bộ request sau!"
+			),
+			"senior": "Dùng `await _sem.WaitAsync(ct); try { ... } finally { _sem.Release(); }`. Với lock đồng bộ thuần không có `await` trên .NET 9+, dùng `System.Threading.Lock` mới nhanh và nhẹ hơn `object`.",
+			"exception": "Không giữ lock in-memory qua nhiều Pod — cần lock phân tán hoặc DB atomic update/Optimistic Concurrency (`RowVersion`).",
+		},
+		{
+			"tag": "Parallel Async",
+			"q": "Tại sao không dùng `Parallel.ForEach` để gọi 100 API hoặc query DB song song?",
+			"physics": (
+				"1) `Parallel.ForEach` thiết kế cho **CPU-bound**: nếu bạn viết `async` bên trong nó sẽ biến thành `async void` (nuốt exception / crash process!), còn nếu dùng `.Result` sẽ gây **ThreadPool Starvation**.\n"
+				"2) Dùng `Task.WhenAll(items.Select(CallApiAsync))` không giới hạn lại bắn 10.000 request cùng lúc làm sập Connection Pool / Rate Limit bên kia!"
+			),
+			"senior": "Dùng **`Parallel.ForEachAsync`** (.NET 6+) với `MaxDegreeOfParallelism = 5..10` để chạy I/O song song có kiểm soát tốc độ và truyền `CancellationToken`.",
+			"exception": "Chỉ gọi 2–3 task độc lập ngắn (vd: lấy Profile + lấy Cart) thì `Task.WhenAll` rất gọn.",
+		},
+		{
+			"tag": "Middleware Order",
+			"q": "Tại sao đổi sai thứ tự `UseAuthentication()`, `UseAuthorization()`, `UseRateLimiter()`, `UseExceptionHandler()` lại gây lỗ hổng bảo mật hoặc lộ stacktrace?",
+			"physics": (
+				"1) ASP.NET Core Middleware chạy theo mô hình **Búp bê Nga (Pipeline 2 chiều vào/ra)**.\n"
+				"2) Đặt `UseExceptionHandler()` sau `MapControllers()` -> lỗi trong Controller không được bắt!\n"
+				"3) Đặt `UseAuthorization()` trước `UseAuthentication()` -> `HttpContext.User` chưa được parse từ JWT -> luôn trả `401/403`!\n"
+				"4) Đặt `UseRateLimiter()` sau middleware tốn DB/Auth nặng -> kẻ tấn công vẫn đốt sạch CPU trước khi bị chặn."
+			),
+			"senior": "Thứ tự chuẩn: `UseExceptionHandler` -> `UseHttpsRedirection` -> `UseRouting` -> `UseCors` -> `UseRateLimiter` -> `UseAuthentication` -> `UseAuthorization` -> `MapControllers`.",
+			"exception": "Nếu Rate Limit theo `UserId` (sau khi parse JWT), phải đặt `UseRateLimiter()` sau `UseAuthentication()`.",
+		},
+		{
+			"tag": "Rate Limit",
+			"q": "Tại sao `FixedWindowRateLimiter` trong `AddRateLimiter` vẫn cho phép lọt gấp đôi traffic và vô dụng khi chạy nhiều Pod?",
+			"physics": (
+				"1) **Boundary Burst**: Giới hạn 100 req/phút; attacker gửi 100 req lúc `00:59` và 100 req lúc `01:01` -> tổng **200 req trong 2 giây** lọt qua ngon lành!\n"
+				"2) `AddRateLimiter` mặc định lưu bộ đếm trong **RAM từng Pod** -> scale lên 10 Pod thì giới hạn tự nhân 10 lần."
+			),
+			"senior": "Dùng **Sliding Window / Token Bucket** tại API Gateway (YARP/Envoy/Nginx) kết hợp **Redis** (atomic Lua script) để đồng bộ limit toàn cụm.",
+			"exception": "Bảo vệ cục bộ chống crash 1 Pod cụ thể (Concurrency Limiter / Bulkhead) vẫn dùng tốt ở từng service.",
+		},
+		{
+			"tag": "Graceful Shutdown",
+			"q": "Tại sao không cấu hình Graceful Shutdown khi deploy Kubernetes Rolling Update lại gây lỗi `502 Bad Gateway` và rớt đơn hàng?",
+			"physics": (
+				"1) Khi K8s gửi `SIGTERM` cho Pod, quá trình rút IP Pod khỏi Service/Ingress diễn ra **bất đồng bộ** (mất 1–3 giây).\n"
+				"2) Nếu app tắt ngay lập tức trong 0ms, các request vừa bay tới hoặc đang ghi DB giữa chừng bị cắt kết nối TCP -> trả `502` và làm hỏng state!"
+			),
+			"senior": "Thêm `preStop: sleep 5` trên K8s để Load Balancer kịp ngắt traffic mới; trong .NET tăng `HostOptions.ShutdownTimeout` (vd: 30s) để Kestrel xử lý nốt request đang chạy và `BackgroundService` dừng an toàn qua `stoppingToken`.",
+			"exception": "Môi trường dev local.",
+		},
+		{
+			"tag": "Kestrel Sync IO",
+			"q": "Tại sao Kestrel mặc định ném `InvalidOperationException` khi bạn gọi `Request.Body.Read()` hoặc `StreamReader.ReadToEnd()` đồng bộ?",
+			"physics": (
+				"1) Đọc/ghi HTTP Stream đồng bộ block cứng ThreadPool thread chờ gói tin TCP từ mạng chậm (Slowloris attack chỉ cần vài trăm kết nối chậm là treo sạch ThreadPool server!).\n"
+				"2) Từ .NET Core 3.0+, Kestrel tắt `AllowSynchronousIO` để bảo vệ hiệu năng."
+			),
+			"senior": "Luôn dùng `await reader.ReadToEndAsync(ct)` / `await JsonSerializer.DeserializeAsync(..., ct)`; tuyệt đối không bật `AllowSynchronousIO = true` làm workaround.",
+			"exception": "Thư viện legacy bên thứ 3 không có bản async (nên tách ra service riêng hoặc nâng cấp thư viện).",
+		},
+		{
+			"tag": "Saga Style",
+			"q": "Trong Microservices, khi nào Saga Choreography (bắn event dây chuyền) biến thành 'cơn ác mộng' và phải chuyển sang Orchestration?",
+			"physics": (
+				"1) **Choreography** (Order -> Payment -> Inventory -> Shipping tự nghe event của nhau): Khi luồng chỉ 2–3 bước thì gọn, nhưng lên 6–8 bước kèm luồng bù trừ (Compensating) khi lỗi -> không ai biết tổng thể luồng đang ở đâu, dễ tạo vòng lặp sự kiện ẩn!\n"
+				"2) Thay đổi thứ tự 1 bước buộc sửa & deploy đồng loạt nhiều service."
+			),
+			"senior": "Luồng phức tạp nhiều bước/timeout/compensation dùng **Saga Orchestration** (vd: MassTransit State Machine / Temporal) để tập trung trạng thái và luật rẽ nhánh ở 1 chỗ rõ ràng.",
+			"exception": "Các side-effect đơn giản 1 chiều (OrderCreated -> SendEmail + UpdateAnalytics) dùng Choreography cực kỳ gọn nhẹ.",
+		},
+		{
+			"tag": "Idempotency Key",
+			"q": "Tại sao API `POST /payments` hoặc `POST /orders` bắt buộc phải có `Idempotency-Key` dù DB đã có Transaction?",
+			"physics": (
+				"1) Mobile chạy mạng 4G chập chờn: Server đã trừ tiền & commit DB xong, nhưng gói HTTP `200 OK` bị rớt trên đường trả về.\n"
+				"2) Client thấy Timeout nên tự động bấm Gửi lại (Retry) -> Server nhận như 1 request mới và **trừ tiền lần thứ 2**!"
+			),
+			"senior": "Client gửi header `Idempotency-Key` (UUID); Server kiểm tra/lưu key (Redis/DB Unique Constraint) gắn với kết quả response -> nếu trùng key thì trả lại đúng response cũ, KHÔNG chạy lại nghiệp vụ.",
+			"exception": "Các API đọc (`GET`) hoặc `PUT/DELETE` đã tự idempotent theo bản chất.",
+		},
+		{
+			"tag": "Fencing Token",
+			"q": "Tại sao dùng Redis Distributed Lock (`SET key val NX PX 10000`) vẫn có thể bị 2 Pod ghi đè dữ liệu của nhau?",
+			"physics": (
+				"1) Pod A giữ Redis Lock (TTL 10s), chuẩn bị ghi DB thì gặp **GC Pause (Stop-the-World)** hoặc lag mạng 12 giây.\n"
+				"2) Hết 10s Redis tự nhả lock -> Pod B lấy được lock và ghi DB xong.\n"
+				"3) Pod A tỉnh dậy tiếp tục ghi đè lên dữ liệu của Pod B mà không hề biết lock của mình đã hết hạn!"
+			),
+			"senior": "Kết hợp **Fencing Token** (số thứ tự tăng dần từ lock service) hoặc **Optimistic Concurrency (`RowVersion` / `xmin`)** ở tầng DB để DB từ chối mọi lượt ghi mang token cũ hơn.",
+			"exception": "Tác vụ chỉ để tối ưu tránh làm trùng việc vô hại (như gửi thông báo hoặc warm cache).",
+		},
+		{
+			"tag": "Trace Propagation",
+			"q": "Tại sao dùng OpenTelemetry Tracing cho HTTP thấy đủ dấu vết, nhưng cứ qua RabbitMQ/Kafka là đứt gãy mất `TraceId`?",
+			"physics": (
+				"1) HTTP tự động truyền header W3C `traceparent` qua `HttpClient`.\n"
+				"2) Khi đẩy message qua Broker, nếu Producer không nhét `traceparent` vào Message Headers và Consumer không trích xuất (`ActivityContext`) để nối tiếp Span -> mỗi service sinh ra 1 `TraceId` mới rời rạc!"
+			),
+			"senior": "Dùng thư viện có tích hợp sẵn OpenTelemetry propagation (như MassTransit / Confluent.Kafka instrumentation) hoặc tự inject/extract `Activity.Current.Id` qua Message Headers.",
+			"exception": "Không ngoại lệ trong hệ thống Microservices production cần debug latency/lỗi xuyên service.",
+		},
+		{
+			"tag": "gRPC vs REST",
+			"q": "Tại sao giao tiếp nội bộ giữa các Microservice tải cao lại ưu tiên gRPC thay vì REST/JSON, nhưng vẫn giữ REST ở biên ngoài?",
+			"physics": (
+				"1) REST/JSON tuần tự hoá text (tốn CPU parse chuỗi, payload lớn) và thường chạy HTTP/1.1 dễ nghẽn connection.\n"
+				"2) **gRPC** dùng **Protobuf nhị phân** (nhỏ hơn 3–10 lần, serialize cực nhanh) + **HTTP/2 Multiplexing** (nhiều request chạy song song trên 1 kết nối TCP)."
+			),
+			"senior": "Public API cho Web/Mobile dùng **REST/JSON** (dễ debug, tương thích trình duyệt/CDN); Internal Service-to-Service gọi nhiều/latency thấp dùng **gRPC**.",
+			"exception": "Service nội bộ traffic thấp (< vài chục RPS) thì REST/JSON vẫn đủ tốt và dễ debug bằng curl/Postman.",
+		},
+		{
+			"tag": "Health Probes",
+			"q": "Tại sao cho Kubernetes Liveness Probe (`/healthz`) kiểm tra luôn Postgres và Redis lại gây sập dây chuyền toàn cụm?",
+			"physics": (
+				"1) Nếu Postgres bị giật mạng 3 giây -> `/healthz` trả `503` -> Kubernetes tưởng tất cả 20 Pod API bị treo nên **Restart đồng loạt cả 20 Pod**!\n"
+				"2) Khi DB vừa hồi phục, 20 Pod cùng khởi động lại tạo bão connection & warm-up cache làm DB sập tiếp (Death Spiral)!"
+			),
+			"senior": "Tách rõ 2 probe: **Liveness (`/healthz`)** chỉ check app còn sống/không deadlock (`200 OK`); **Readiness (`/readyz`)** mới check Postgres/Redis/Broker để K8s tạm rút Pod khỏi Load Balancer mà KHÔNG restart Pod.",
+			"exception": "Chỉ cho Liveness fail khi chính tiến trình app bị kẹt vĩnh viễn không thể tự phục hồi (Deadlock / corrupted state).",
 		},
 	],
 }
