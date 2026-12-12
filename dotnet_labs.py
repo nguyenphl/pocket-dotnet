@@ -1,0 +1,502 @@
+"""Lab viết code có judge — gán vào SPEC["labs"]. Schema: pocket-techkit/CONTENT_SCHEMA.md"""
+
+LABS = [
+	{
+		"id": "lb_net_async_await_ct",
+		"topic": "Async, Threading & Concurrency",
+		"level": "basic",
+		"title": "Bỏ .Result, async toàn tuyến",
+		"task": "Hàm `Get` của OrderService đang gọi `_repo.GetAsync(id).Result` trong request. Viết lại thành `GetAsync` trả `Task<OrderDto>`, dùng `await` và truyền `CancellationToken` xuống `_repo.GetAsync`. Không dùng .Result/.Wait()/Task.Run.",
+		"starter": "public OrderDto Get(long id)\n{\n\treturn _repo.GetAsync(id).Result;\n}\n",
+		"hints": [
+			"Chữ ký mới: `public async Task<OrderDto> GetAsync(long id, CancellationToken ct)`.",
+			"`return await _repo.GetAsync(id, ct);`",
+		],
+		"solution": "public async Task<OrderDto> GetAsync(long id, CancellationToken ct)\n{\n\treturn await _repo.GetAsync(id, ct);\n}\n",
+		"explain": "`.Result` giữ 1 worker thread đứng chờ; nhiều request đồng thời gây ThreadPool starvation (CPU thấp, latency cao). `await` trả thread về pool trong lúc chờ I/O, còn `CancellationToken` cho phép dừng việc khi client huỷ hoặc host shutdown. `Task.Run` bọc ngoài chỉ chuyển việc chặn sang thread khác của cùng pool.",
+		"checks": {
+			"must": [
+				[r"\basync\s+Task\s*<\s*OrderDto\s*>", "chữ ký async Task<OrderDto>"],
+				[r"\bawait\s+_repo\s*\.\s*GetAsync\s*\(", "await _repo.GetAsync(...)"],
+				[r"CancellationToken\s+\w+", "tham số CancellationToken"],
+				[r"GetAsync\s*\(\s*id\s*,\s*\w+\s*\)", "truyền token xuống _repo.GetAsync(id, ct)"],
+			],
+			"forbid": [
+				[r"\.Result\b", "bỏ .Result"],
+				[r"\.Wait\s*\(", "bỏ .Wait()"],
+				[r"GetAwaiter\s*\(\s*\)\s*\.\s*GetResult", "bỏ GetAwaiter().GetResult()"],
+				[r"Task\s*\.\s*Run\b", "bỏ Task.Run trong request"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_oversell_executeupdate",
+		"topic": "Locking, Oversell & Idempotency",
+		"level": "mid",
+		"title": "Chống oversell bằng ExecuteUpdateAsync",
+		"task": "Hàm đang đọc Product rồi trừ kho (check-then-act) nên bán lố khi tải cao. Viết lại bằng một lệnh `ExecuteUpdateAsync` (EF Core 7+): chỉ trừ `Stock` khi `Stock >= qty`, rồi trả `true` nếu có đúng 1 dòng bị ảnh hưởng. Biến: `db`, `id`, `qty`, `ct`.",
+		"starter": "var p = await db.Products.FindAsync(id);\nif (p.Stock < qty) return false;\np.Stock -= qty;\nawait db.SaveChangesAsync(ct);\nreturn true;\n",
+		"hints": [
+			"`db.Products.Where(p => p.Id == id && p.Stock >= qty)` rồi `.ExecuteUpdateAsync(...)`.",
+			"`s => s.SetProperty(p => p.Stock, p => p.Stock - qty)`, kết quả `int rows`, `return rows == 1;`",
+		],
+		"solution": "var rows = await db.Products\n\t.Where(p => p.Id == id && p.Stock >= qty)\n\t.ExecuteUpdateAsync(s => s.SetProperty(p => p.Stock, p => p.Stock - qty), ct);\nreturn rows == 1;\n",
+		"explain": "Điều kiện nằm trong WHERE của cùng một câu UPDATE nên DB kiểm và trừ nguyên tử, không có khoảng hở như đọc rồi ghi. Số dòng bị ảnh hưởng cho biết có bán được không. Lưu ý ExecuteUpdate bỏ qua ChangeTracker và SaveChanges interceptor.",
+		"checks": {
+			"must": [
+				[r"\bExecuteUpdateAsync\s*\(", "ExecuteUpdateAsync"],
+				[r"Where\s*\(.*?(\bStock\s*>=\s*\w+|\w+\s*<=\s*\w+\.Stock)", "điều kiện Stock >= qty trong Where"],
+				[r"SetProperty\s*\(.*?Stock\s*,.*?Stock\s*-\s*\w+", "SetProperty trừ Stock"],
+				[r"([=!]=\s*[01]\b|>\s*0\b|>=\s*1\b)", "kiểm số dòng bị ảnh hưởng (RowsAffected)"],
+			],
+			"forbid": [
+				[r"FindAsync|SaveChangesAsync|SaveChanges\s*\(", "bỏ đọc rồi ghi + SaveChanges"],
+				[r"\.Stock\s*-=", "không trừ Stock trong bộ nhớ"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_lock_ordering",
+		"topic": "Locking, Oversell & Idempotency",
+		"level": "mid",
+		"title": "Lock ordering tránh deadlock",
+		"task": "Chuyển tiền giữa hai Account `from` và `to` (cùng process) bằng hai `lock` lồng nhau; hai luồng chuyển chéo nhau đang deadlock. Luôn lock theo thứ tự cố định của `Id` (nhỏ trước), rồi trừ/cộng `Balance` bên trong.",
+		"starter": "lock (from)\n{\n\tlock (to)\n\t{\n\t\tfrom.Balance -= amt;\n\t\tto.Balance += amt;\n\t}\n}\n",
+		"hints": [
+			"Xác định `first` và `second` trước khi lock: so sánh `from.Id` với `to.Id`.",
+			"`var (first, second) = from.Id < to.Id ? (from, to) : (to, from);` rồi `lock (first) { lock (second) { ... } }`",
+		],
+		"solution": "var (first, second) = from.Id < to.Id ? (from, to) : (to, from);\nlock (first)\n{\n\tlock (second)\n\t{\n\t\tfrom.Balance -= amt;\n\t\tto.Balance += amt;\n\t}\n}\n",
+		"explain": "Deadlock xảy ra khi A giữ x chờ y còn B giữ y chờ x. Nếu mọi luồng lấy khoá theo cùng một thứ tự toàn cục (ở đây theo Id) thì không thể có chu trình chờ. Với DB làm tương tự: sắp xếp danh sách Id (`OrderBy`) trước khi khoá/cập nhật nhiều hàng.",
+		"checks": {
+			"must": [
+				[r"(OrderBy\s*\([^)]*\bId|\.Id\s*[<>]=?\s*\w+\.Id|\.Id\s*\.\s*CompareTo)", "so sánh/sắp xếp theo Id trước khi lock"],
+				[r"\block\s*\(.*?\block\s*\(", "hai lock lồng nhau"],
+				[r"Balance\s*-=", "trừ Balance"],
+				[r"Balance\s*\+=", "cộng Balance"],
+			],
+			"forbid": [
+				[r"\block\s*\(\s*from\s*\)\s*\{?\s*lock\s*\(\s*to\s*\)", "không lock(from) rồi lock(to) theo thứ tự tuỳ ý"],
+				[r"\block\s*\([^)]*\)\s*\{[^}]*\bawait\b", "không await trong lock"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_semaphore_async",
+		"topic": "Async, Threading & Concurrency",
+		"level": "mid",
+		"title": "SemaphoreSlim thay lock trong code async",
+		"task": "`RefreshAsync` dùng `lock` bao quanh `await LoadAsync()` (không biên dịch được). Dùng `SemaphoreSlim _gate = new(1, 1)`: `await _gate.WaitAsync(ct)`, `try/finally` và `Release()`; truyền `ct` cho `LoadAsync`.",
+		"starter": "private readonly object _gate = new();\n\npublic async Task RefreshAsync()\n{\n\tlock (_gate)\n\t{\n\t\tawait LoadAsync();\n\t}\n}\n",
+		"hints": [
+			"`private readonly SemaphoreSlim _gate = new(1, 1);`",
+			"`await _gate.WaitAsync(ct); try { await LoadAsync(ct); } finally { _gate.Release(); }`",
+		],
+		"solution": "private readonly SemaphoreSlim _gate = new(1, 1);\n\npublic async Task RefreshAsync(CancellationToken ct)\n{\n\tawait _gate.WaitAsync(ct);\n\ttry { await LoadAsync(ct); }\n\tfinally { _gate.Release(); }\n}\n",
+		"explain": "`lock` (Monitor) gắn với thread nên không dùng được qua `await` (compiler cấm). `SemaphoreSlim.WaitAsync` không chặn thread trong lúc chờ; `Release` phải nằm trong `finally` để không giữ khoá mãi khi lỗi hoặc huỷ.",
+		"checks": {
+			"must": [
+				[r"\bSemaphoreSlim\b", "dùng SemaphoreSlim"],
+				[r"\bawait\s+\w+\s*\.\s*WaitAsync\s*\(", "await WaitAsync"],
+				[r"\btry\b", "có try"],
+				[r"\bfinally\s*\{?\s*\w+\s*\.\s*Release\s*\(", "Release trong finally"],
+			],
+			"forbid": [
+				[r"\block\s*\(", "bỏ lock"],
+				[r"\.\s*Wait\s*\(", "không Wait() đồng bộ"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_channel_bounded",
+		"topic": "Async, Threading & Concurrency",
+		"level": "mid",
+		"title": "Channel bounded với backpressure",
+		"task": "Worker nội bộ dùng `Channel.CreateUnbounded<Job>()` nên RAM phình khi producer nhanh hơn consumer. Tạo kênh bounded dung lượng 1000 với `FullMode = BoundedChannelFullMode.Wait`, `SingleReader = true`; producer `WriteAsync(job, ct)`, consumer `ReadAllAsync(ct)`.",
+		"starter": "var ch = Channel.CreateUnbounded<Job>();\nch.Writer.TryWrite(job);\nawait foreach (var j in ch.Reader.ReadAllAsync(ct)) await HandleAsync(j, ct);\n",
+		"hints": [
+			"`Channel.CreateBounded<Job>(new BoundedChannelOptions(1000) { ... })`.",
+			"`FullMode = BoundedChannelFullMode.Wait, SingleReader = true`; `await ch.Writer.WriteAsync(job, ct);`",
+		],
+		"solution": "var ch = Channel.CreateBounded<Job>(new BoundedChannelOptions(1000)\n{\n\tFullMode = BoundedChannelFullMode.Wait,\n\tSingleReader = true,\n});\nawait ch.Writer.WriteAsync(job, ct);\nawait foreach (var j in ch.Reader.ReadAllAsync(ct)) await HandleAsync(j, ct);\n",
+		"explain": "Kênh bounded giới hạn bộ nhớ; với `Wait`, `WriteAsync` tạm dừng producer khi đầy, đó là backpressure. `TryWrite` trên kênh đầy trả false và âm thầm làm rơi việc. `DropOldest/DropNewest` chỉ hợp khi mất dữ liệu cũ chấp nhận được.",
+		"checks": {
+			"must": [
+				[r"Channel\s*\.\s*CreateBounded\s*<", "Channel.CreateBounded<T>"],
+				[r"BoundedChannelOptions\s*\(\s*\d", "BoundedChannelOptions(capacity)"],
+				[r"FullMode\s*=\s*BoundedChannelFullMode\s*\.\s*Wait\b", "FullMode = Wait (backpressure)"],
+				[r"\.\s*WriteAsync\s*\(", "producer dùng WriteAsync"],
+				[r"\.\s*ReadAllAsync\s*\(", "consumer dùng ReadAllAsync"],
+			],
+			"forbid": [
+				[r"CreateUnbounded", "bỏ CreateUnbounded"],
+				[r"\.\s*TryWrite\s*\(", "bỏ TryWrite (rơi việc khi đầy)"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_loggermessage",
+		"topic": "Resilience & Observability",
+		"level": "mid",
+		"title": "[LoggerMessage] source generator",
+		"task": "Hot path đang gọi `_logger.LogInformation(\"Order {OrderId} paid {Amount}\", id, amount)`. Viết lớp `static partial class Log` với phương thức mở rộng `OrderPaid(this ILogger logger, long orderId, decimal amount)` gắn `[LoggerMessage]` (EventId, Level Information, cùng message), rồi gọi nó.",
+		"starter": "_logger.LogInformation(\"Order {OrderId} paid {Amount}\", id, amount);\n",
+		"hints": [
+			"`public static partial class Log { ... }` với thuộc tính `[LoggerMessage(EventId = 1001, Level = LogLevel.Information, Message = \"...\")]`.",
+			"`public static partial void OrderPaid(this ILogger logger, long orderId, decimal amount);` và gọi `_logger.OrderPaid(id, amount);`",
+		],
+		"solution": "public static partial class Log\n{\n\t[LoggerMessage(EventId = 1001, Level = LogLevel.Information, Message = \"Order {OrderId} paid {Amount}\")]\n\tpublic static partial void OrderPaid(this ILogger logger, long orderId, decimal amount);\n}\n\n_logger.OrderPaid(id, amount);\n",
+		"explain": "Source generator (.NET 6+) sinh code kiểm `IsEnabled` trước, không boxing `long`/`decimal` và không cấp phát `object[]` như `LogInformation(string, params object[])`. Template cố định còn giúp structured logging có tên trường ổn định.",
+		"checks": {
+			"must": [
+				[r"\[\s*LoggerMessage\s*\(", "thuộc tính [LoggerMessage]"],
+				[r"static\s+partial\s+class", "lớp static partial"],
+				[r"static\s+partial\s+void\s+\w+\s*\(\s*(this\s+)?ILogger\s+\w+", "phương thức static partial void nhận ILogger"],
+				[r"Message\s*=\s*\"[^\"]*\{\w+\}", "Message có placeholder có tên"],
+				[r"\b\w+\s*\.\s*OrderPaid\s*\(", "gọi OrderPaid(...)"],
+			],
+			"forbid": [
+				[r"\.\s*Log(Information|Debug|Warning|Error|Trace)\s*\(", "bỏ gọi LogXxx(string, params object[])"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_resilience_pipeline",
+		"topic": "Resilience & Observability",
+		"level": "adv",
+		"title": "Polly v8: timeout + retry có jitter",
+		"task": "Gọi downstream đang retry thủ công bằng vòng `for` + `Thread.Sleep` cố định (đồng bộ các client thành sóng). Dựng `ResiliencePipeline` bằng `ResiliencePipelineBuilder` (Polly v8): `AddTimeout` 2 giây và `AddRetry` với `RetryStrategyOptions`: 3 lần, `DelayBackoffType.Exponential`, `UseJitter = true`.",
+		"starter": "for (var i = 0; i < 3; i++)\n{\n\ttry { return await client.GetAsync(url, ct); }\n\tcatch { Thread.Sleep(1000); }\n}\n",
+		"hints": [
+			"`new ResiliencePipelineBuilder().AddTimeout(...).AddRetry(new RetryStrategyOptions { ... }).Build()`.",
+			"`MaxRetryAttempts = 3, BackoffType = DelayBackoffType.Exponential, UseJitter = true, Delay = TimeSpan.FromMilliseconds(200)`",
+		],
+		"solution": "var pipeline = new ResiliencePipelineBuilder()\n\t.AddTimeout(TimeSpan.FromSeconds(2))\n\t.AddRetry(new RetryStrategyOptions\n\t{\n\t\tMaxRetryAttempts = 3,\n\t\tBackoffType = DelayBackoffType.Exponential,\n\t\tUseJitter = true,\n\t\tDelay = TimeSpan.FromMilliseconds(200),\n\t})\n\t.Build();\n",
+		"explain": "Backoff mũ giãn dần khoảng chờ, jitter thêm ngẫu nhiên để các client không gửi lại cùng lúc (retry storm). Timeout giới hạn thời gian của một lần chạy. Gọi bằng `await pipeline.ExecuteAsync(async token => ..., ct)`. Thread.Sleep còn chặn thread.",
+		"checks": {
+			"must": [
+				[r"ResiliencePipelineBuilder", "ResiliencePipelineBuilder"],
+				[r"\.\s*AddTimeout\s*\(", "AddTimeout"],
+				[r"\.\s*AddRetry\s*\(", "AddRetry"],
+				[r"MaxRetryAttempts\s*=\s*\d+", "MaxRetryAttempts"],
+				[r"BackoffType\s*=\s*DelayBackoffType\s*\.\s*Exponential", "backoff Exponential"],
+				[r"UseJitter\s*=\s*true", "UseJitter = true"],
+			],
+			"forbid": [
+				[r"Thread\s*\.\s*Sleep", "bỏ Thread.Sleep"],
+				[r"\bfor\s*\(", "bỏ vòng retry thủ công"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_httpclientfactory",
+		"topic": "ASP.NET Core Pipeline & Config",
+		"level": "basic",
+		"title": "IHttpClientFactory thay new HttpClient",
+		"task": "Mỗi request đang `new HttpClient()` (cạn socket, DNS cũ). Đăng ký typed client `PriceClient` bằng `AddHttpClient<PriceClient>` (BaseAddress `https://api.example.com`), nhận `HttpClient` qua constructor và gọi `GetStringAsync($\"prices/{id}\", ct)`.",
+		"starter": "public async Task<string> GetAsync(string id)\n{\n\tusing var http = new HttpClient();\n\treturn await http.GetStringAsync($\"https://api.example.com/prices/{id}\");\n}\n",
+		"hints": [
+			"`builder.Services.AddHttpClient<PriceClient>(c => c.BaseAddress = new Uri(\"https://api.example.com\"));`",
+			"`public sealed class PriceClient(HttpClient http)` rồi `http.GetStringAsync($\"prices/{id}\", ct)`.",
+		],
+		"solution": "builder.Services.AddHttpClient<PriceClient>(c => c.BaseAddress = new Uri(\"https://api.example.com\"));\n\npublic sealed class PriceClient(HttpClient http)\n{\n\tpublic Task<string> GetAsync(string id, CancellationToken ct) =>\n\t\thttp.GetStringAsync($\"prices/{id}\", ct);\n}\n",
+		"explain": "`IHttpClientFactory` quản lý pool `HttpMessageHandler` và xoay vòng định kỳ (giải quyết cạn socket và DNS cũ), cho phép gắn resilience handler. Typed client nhận `HttpClient` do factory tạo. Token được truyền để huỷ khi client bỏ đi.",
+		"checks": {
+			"must": [
+				[r"\bAddHttpClient\s*(<|\()", "AddHttpClient<T>"],
+				[r"\(\s*(HttpClient|IHttpClientFactory)\s+\w+", "inject HttpClient hoặc IHttpClientFactory qua constructor"],
+				[r"GetStringAsync\s*\([^)]*,\s*\w+\s*\)", "truyền CancellationToken vào GetStringAsync"],
+			],
+			"forbid": [
+				[r"new\s+HttpClient\s*\(", "bỏ new HttpClient()"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_ef_read_projection",
+		"topic": "EF Core & Data Access",
+		"level": "mid",
+		"title": "Đọc danh sách: AsNoTracking + Select",
+		"task": "Trang danh sách đơn của khách `cid` chỉ cần Id, Total và số item nhưng đang `Include` cả Items và Payments rồi `ToList()` đồng bộ với tracking. Viết lại: `AsNoTracking`, `Where` theo `CustomerId`, `Select` ra `new OrderRow(o.Id, o.Total, o.Items.Count)`, `ToListAsync(ct)`.",
+		"starter": "var rows = db.Orders\n\t.Include(o => o.Items)\n\t.Include(o => o.Payments)\n\t.Where(o => o.CustomerId == cid)\n\t.ToList();\n",
+		"hints": [
+			"Projection thay cho Include: chỉ lấy cột cần dùng.",
+			"`db.Orders.AsNoTracking().Where(...).Select(o => new OrderRow(...)).ToListAsync(ct)`",
+		],
+		"solution": "var rows = await db.Orders\n\t.AsNoTracking()\n\t.Where(o => o.CustomerId == cid)\n\t.Select(o => new OrderRow(o.Id, o.Total, o.Items.Count))\n\t.ToListAsync(ct);\n",
+		"explain": "Projection chỉ SELECT các cột cần, không tạo entity nên không có ChangeTracker; `Items.Count` dịch thành COUNT trong SQL. Hai `Include` collection còn tạo JOIN nhân tích. `ToList()` đồng bộ chặn thread.",
+		"checks": {
+			"must": [
+				[r"\.\s*AsNoTracking\s*\(", "AsNoTracking"],
+				[r"\.\s*Select\s*\(", "Select projection"],
+				[r"\.\s*Where\s*\(.*?CustomerId", "Where theo CustomerId"],
+				[r"\.\s*ToListAsync\s*\(", "ToListAsync"],
+			],
+			"forbid": [
+				[r"\.\s*Include\s*\(", "bỏ Include thừa"],
+				[r"\.\s*ToList\s*\(\s*\)", "bỏ ToList() đồng bộ"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_ef_split_query",
+		"topic": "EF Core & Data Access",
+		"level": "mid",
+		"title": "AsSplitQuery tránh cartesian explosion",
+		"task": "Cần nạp một Order (theo `id`) kèm đầy đủ `Items` và `Payments` để hiển thị chi tiết. Hai `Include` collection trong một query gây JOIN nhân tích. Viết lại với `AsNoTracking`, hai `Include`, `AsSplitQuery()` và `SingleAsync(ct)`.",
+		"starter": "var order = await db.Orders\n\t.Include(o => o.Items)\n\t.Include(o => o.Payments)\n\t.Where(o => o.Id == id)\n\t.SingleAsync(ct);\n",
+		"hints": [
+			"Thêm `.AsSplitQuery()` trước câu cuối.",
+			"`.AsNoTracking()` vì chỉ đọc để hiển thị.",
+		],
+		"solution": "var order = await db.Orders\n\t.AsNoTracking()\n\t.Include(o => o.Items)\n\t.Include(o => o.Payments)\n\t.AsSplitQuery()\n\t.Where(o => o.Id == id)\n\t.SingleAsync(ct);\n",
+		"explain": "Một query với hai collection sinh số dòng = Items x Payments. `AsSplitQuery()` (EF Core 5+) tách thành nhiều SQL, mỗi cái cho một collection, đổi cartesian lấy thêm round trip (và có thể thiếu nhất quán nếu dữ liệu đổi giữa các query). AsNoTracking khi chỉ đọc.",
+		"checks": {
+			"must": [
+				[r"\.\s*AsSplitQuery\s*\(\s*\)", "AsSplitQuery()"],
+				[r"\.\s*AsNoTracking\s*\(", "AsNoTracking"],
+				[r"\.\s*Include\s*\(.*?\.\s*Include\s*\(", "hai Include"],
+				[r"\.\s*SingleAsync\s*\(\s*\w+\s*\)", "SingleAsync(ct)"],
+			],
+			"forbid": [
+				[r"\.\s*(Single|ToList)\s*\(\s*\)", "bỏ bản đồng bộ"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_idempotency_key_endpoint",
+		"topic": "Locking, Oversell & Idempotency",
+		"level": "adv",
+		"title": "Endpoint idempotent theo Idempotency-Key",
+		"task": "`POST /payments` bị client retry nên tạo thanh toán trùng. Đọc header `Idempotency-Key` (thiếu thì `Results.BadRequest`), thêm `Payment(key, req.Amount)` rồi `SaveChangesAsync`; cột key có unique index. Nếu `DbUpdateException` thì lấy bản ghi cũ theo key trả `Results.Ok`. Không dùng AnyAsync kiểm trước.",
+		"starter": "app.MapPost(\"/payments\", async (PayRequest req, AppDb db, CancellationToken ct) =>\n{\n\tdb.Payments.Add(new Payment(Guid.NewGuid().ToString(), req.Amount));\n\tawait db.SaveChangesAsync(ct);\n\treturn Results.Created(\"/payments\", req);\n});\n",
+		"hints": [
+			"`[FromHeader(Name = \"Idempotency-Key\")] string key` trong tham số của lambda.",
+			"`catch (DbUpdateException) { var old = await db.Payments.AsNoTracking().FirstAsync(p => p.IdempotencyKey == key, ct); return Results.Ok(old); }`",
+		],
+		"solution": "app.MapPost(\"/payments\", async (PayRequest req, [FromHeader(Name = \"Idempotency-Key\")] string key, AppDb db, CancellationToken ct) =>\n{\n\tif (string.IsNullOrWhiteSpace(key)) return Results.BadRequest(\"Idempotency-Key required\");\n\tdb.Payments.Add(new Payment(key, req.Amount));\n\ttry { await db.SaveChangesAsync(ct); }\n\tcatch (DbUpdateException)\n\t{\n\t\tvar old = await db.Payments.AsNoTracking().FirstAsync(p => p.IdempotencyKey == key, ct);\n\t\treturn Results.Ok(old);\n\t}\n\treturn Results.Created($\"/payments/{key}\", req);\n});\n",
+		"explain": "Khoá duy nhất trên key biến việc chặn trùng thành thao tác nguyên tử của DB: hai request song song thì một cái thua với DbUpdateException và nhận lại kết quả cũ. `AnyAsync` rồi `Add` có khoảng hở (race). Trong thực tế nên phân biệt lỗi unique với lỗi khác và lưu cả hash body để từ chối cùng key khác nội dung.",
+		"checks": {
+			"must": [
+				[r"Idempotency-Key", "đọc header Idempotency-Key"],
+				[r"IsNullOrWhiteSpace|IsNullOrEmpty", "kiểm key rỗng"],
+				[r"SaveChangesAsync\s*\(", "SaveChangesAsync"],
+				[r"catch\s*\(\s*DbUpdateException", "bắt DbUpdateException (vi phạm unique)"],
+				[r"(First|Single)(OrDefault)?Async\s*\(.*?\bkey\b", "lấy bản ghi cũ theo key"],
+			],
+			"forbid": [
+				[r"AnyAsync\s*\([^;]*(Key|key)", "không kiểm tồn tại trước khi thêm (race)"],
+				[r"Guid\s*\.\s*NewGuid", "không sinh key ngẫu nhiên phía server"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_mt_consumer_idempotent",
+		"topic": "Distributed: Outbox/Inbox/Saga/MQ",
+		"level": "adv",
+		"title": "MassTransit consumer idempotent theo MessageId",
+		"task": "Consumer `PaymentCaptured` có thể nhận trùng message. Trong `Consume(ConsumeContext<PaymentCaptured> ctx)`: lấy `ctx.MessageId` (thiếu thì throw), mở transaction `db.Database.BeginTransactionAsync`, thêm `ProcessedMessage(id)` vào `db.ProcessedMessages` rồi `SaveChangesAsync`; nếu `DbUpdateException` (trùng) thì `return`. Sau đó cập nhật đơn bằng `ExecuteUpdateAsync` và `CommitAsync`.",
+		"starter": "public async Task Consume(ConsumeContext<PaymentCaptured> ctx)\n{\n\tawait db.Orders.Where(o => o.Id == ctx.Message.OrderId)\n\t\t.ExecuteUpdateAsync(s => s.SetProperty(o => o.Status, \"Paid\"), ctx.CancellationToken);\n}\n",
+		"hints": [
+			"`ProcessedMessages` có khoá chính/unique theo MessageId, nên chèn trùng ném `DbUpdateException`.",
+			"Marker và cập nhật đơn phải cùng transaction: `await using var tx = ...; ... await tx.CommitAsync(ct);`",
+		],
+		"solution": "public async Task Consume(ConsumeContext<PaymentCaptured> ctx)\n{\n\tvar id = ctx.MessageId ?? throw new InvalidOperationException(\"MessageId missing\");\n\tawait using var tx = await db.Database.BeginTransactionAsync(ctx.CancellationToken);\n\tdb.ProcessedMessages.Add(new ProcessedMessage(id));\n\ttry { await db.SaveChangesAsync(ctx.CancellationToken); }\n\tcatch (DbUpdateException) { return; }\n\tawait db.Orders.Where(o => o.Id == ctx.Message.OrderId)\n\t\t.ExecuteUpdateAsync(s => s.SetProperty(o => o.Status, \"Paid\"), ctx.CancellationToken);\n\tawait tx.CommitAsync(ctx.CancellationToken);\n}\n",
+		"explain": "Broker giao at-least-once nên cùng MessageId có thể tới nhiều lần. Chèn marker với khoá duy nhất trong cùng transaction với tác dụng phụ DB làm hai việc nguyên tử: lần trùng bị loại, lần lỗi giữa chừng rollback cả marker. Không dùng Guid mới làm khoá dedupe. Tác dụng phụ ngoài DB vẫn cần idempotency key riêng.",
+		"checks": {
+			"must": [
+				[r"\.\s*MessageId\b", "dùng MessageId làm khoá dedupe"],
+				[r"BeginTransactionAsync", "mở transaction"],
+				[r"ProcessedMessages\s*\.\s*Add\s*\(", "ghi marker vào ProcessedMessages"],
+				[r"catch\s*\(\s*DbUpdateException", "bắt trùng khoá (DbUpdateException)"],
+				[r"\bCommitAsync\s*\(", "CommitAsync"],
+			],
+			"forbid": [
+				[r"Guid\s*\.\s*NewGuid", "không dùng Guid mới làm khoá dedupe"],
+				[r"\.Result\b|\.\s*Wait\s*\(", "không chặn đồng bộ"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_valuetask_configureawait",
+		"topic": "Memory, GC & Performance",
+		"level": "adv",
+		"title": "ValueTask và ConfigureAwait(false) đúng chỗ",
+		"task": "Thư viện nội bộ `GetAsync(long id, CancellationToken ct)` thường trả từ cache đồng bộ nhưng đang luôn tạo `Task`. Trả `ValueTask<Price>`: cache hit thì `new ValueTask<Price>(p)`, miss thì `new ValueTask<Price>(LoadAsync(id, ct))`; trong `LoadAsync` dùng `.ConfigureAwait(false)` (mã thư viện).",
+		"starter": "public Task<Price> GetAsync(long id, CancellationToken ct)\n{\n\tif (_cache.TryGetValue(id, out var p)) return Task.FromResult(p);\n\treturn LoadAsync(id, ct);\n}\n",
+		"hints": [
+			"`return _cache.TryGetValue(id, out var p) ? new ValueTask<Price>(p) : new ValueTask<Price>(LoadAsync(id, ct));`",
+			"`private async Task<Price> LoadAsync(...) { var p = await _repo.FindAsync(id, ct).ConfigureAwait(false); ... }`",
+		],
+		"solution": "public ValueTask<Price> GetAsync(long id, CancellationToken ct)\n{\n\treturn _cache.TryGetValue(id, out var p) ? new ValueTask<Price>(p) : new ValueTask<Price>(LoadAsync(id, ct));\n}\n\nprivate async Task<Price> LoadAsync(long id, CancellationToken ct)\n{\n\tvar p = await _repo.FindAsync(id, ct).ConfigureAwait(false);\n\t_cache[id] = p;\n\treturn p;\n}\n",
+		"explain": "ValueTask tránh cấp phát khi kết quả có sẵn đồng bộ (cache hit). Quy tắc dùng: chỉ await một lần, không await nhiều lần/.Result, chuyển sang Task bằng AsTask khi cần giữ lại. `ConfigureAwait(false)` hợp lý ở thư viện để không phụ thuộc ngữ cảnh; ASP.NET Core không có SynchronizationContext nên với code ứng dụng thường không cần.",
+		"checks": {
+			"must": [
+				[r"ValueTask\s*<\s*Price\s*>\s+GetAsync", "GetAsync trả ValueTask<Price>"],
+				[r"new\s+ValueTask\s*<\s*Price\s*>\s*\(", "khởi tạo ValueTask<Price>"],
+				[r"\.\s*ConfigureAwait\s*\(\s*false\s*\)", "ConfigureAwait(false) trong thư viện"],
+				[r"TryGetValue", "đi đường cache đồng bộ"],
+			],
+			"forbid": [
+				[r"Task\s*\.\s*FromResult", "bỏ Task.FromResult (cấp phát Task)"],
+				[r"\.Result\b|Task\s*\.\s*Run\b", "không .Result / Task.Run"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_graceful_shutdown_worker",
+		"topic": "ASP.NET Core Pipeline & Config",
+		"level": "mid",
+		"title": "BackgroundService dừng sạch khi shutdown",
+		"task": "Worker chạy `while (true)` với `Thread.Sleep`, nên bị SIGKILL khi Kubernetes tắt pod. Viết `ExecuteAsync(CancellationToken stoppingToken)` lặp `while (!stoppingToken.IsCancellationRequested)`, gọi `ProcessBatchAsync(stoppingToken)`, `await Task.Delay(..., stoppingToken)`, bắt `OperationCanceledException` để thoát. Thêm constructor nhận `IHostApplicationLifetime lifetime` và `lifetime.ApplicationStopping.Register(...)` để ngừng nhận việc mới.",
+		"starter": "protected override async Task ExecuteAsync(CancellationToken stoppingToken)\n{\n\twhile (true)\n\t{\n\t\tawait ProcessBatchAsync();\n\t\tThread.Sleep(1000);\n\t}\n}\n",
+		"hints": [
+			"Constructor: `public Worker(IHostApplicationLifetime lifetime) => lifetime.ApplicationStopping.Register(() => _accepting = false);`",
+			"`try { ...; await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken); } catch (OperationCanceledException) { break; }`",
+		],
+		"solution": "public Worker(IHostApplicationLifetime lifetime) =>\n\tlifetime.ApplicationStopping.Register(() => _accepting = false);\n\nprotected override async Task ExecuteAsync(CancellationToken stoppingToken)\n{\n\twhile (!stoppingToken.IsCancellationRequested)\n\t{\n\t\ttry { await ProcessBatchAsync(stoppingToken); await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken); }\n\t\tcatch (OperationCanceledException) { break; }\n\t}\n}\n",
+		"explain": "Khi host nhận SIGTERM, `stoppingToken` bị huỷ; worker phải tôn trọng nó và trả về trong `ShutdownTimeout`, nếu không process bị kill giữa chừng. `ApplicationStopping` là chỗ đổi cờ readiness/ngừng nhận việc. `Thread.Sleep` chặn thread và không bị huỷ.",
+		"checks": {
+			"must": [
+				[r"IHostApplicationLifetime", "inject IHostApplicationLifetime"],
+				[r"\.\s*ApplicationStopping\b", "dùng ApplicationStopping"],
+				[r"stoppingToken\s*\.\s*IsCancellationRequested", "vòng lặp theo stoppingToken"],
+				[r"Task\s*\.\s*Delay\s*\([^;]*stoppingToken", "Task.Delay có stoppingToken"],
+				[r"OperationCanceledException", "bắt OperationCanceledException"],
+			],
+			"forbid": [
+				[r"while\s*\(\s*true\s*\)", "bỏ while (true)"],
+				[r"Thread\s*\.\s*Sleep", "bỏ Thread.Sleep"],
+				[r"\.Result\b|\.\s*Wait\s*\(", "không chặn đồng bộ"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_ef_bulk_delete",
+		"topic": "EF Core & Data Access",
+		"level": "basic",
+		"title": "ExecuteDeleteAsync xoá hàng loạt",
+		"task": "Job dọn session đang `ToListAsync` cả triệu dòng rồi `RemoveRange` + `SaveChangesAsync`. Viết một lệnh `ExecuteDeleteAsync(ct)` (EF Core 7+) xoá `Sessions` có `ExpiresAt < now`, gán kết quả vào `deleted`.",
+		"starter": "var old = await db.Sessions.Where(s => s.ExpiresAt < now).ToListAsync(ct);\ndb.Sessions.RemoveRange(old);\nawait db.SaveChangesAsync(ct);\n",
+		"hints": [
+			"Giữ nguyên `Where`, bỏ ToListAsync.",
+			"`var deleted = await db.Sessions.Where(s => s.ExpiresAt < now).ExecuteDeleteAsync(ct);`",
+		],
+		"solution": "var deleted = await db.Sessions\n\t.Where(s => s.ExpiresAt < now)\n\t.ExecuteDeleteAsync(ct);\n",
+		"explain": "ExecuteDeleteAsync sinh một câu DELETE ... WHERE, không nạp entity nên không tốn RAM và không có ChangeTracker. Đổi lại interceptor/soft-delete dựa trên tracker không chạy; bảng rất lớn nên xoá theo lô để giữ transaction ngắn.",
+		"checks": {
+			"must": [
+				[r"\.\s*ExecuteDeleteAsync\s*\(", "ExecuteDeleteAsync"],
+				[r"\.\s*Where\s*\(.*?ExpiresAt\s*<", "Where ExpiresAt < now"],
+			],
+			"forbid": [
+				[r"RemoveRange|\.\s*Remove\s*\(", "bỏ Remove/RemoveRange"],
+				[r"ToListAsync|ToList\s*\(", "không nạp dữ liệu lên RAM"],
+				[r"SaveChanges", "không cần SaveChanges"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_rowversion_retry",
+		"topic": "Locking, Oversell & Idempotency",
+		"level": "mid",
+		"title": "Optimistic concurrency: bắt và thử lại",
+		"task": "`Product` đã có cột `[Timestamp] RowVersion`. Viết vòng thử tối đa 3 lần: đọc Product bằng `SingleAsync`, nếu `Stock < qty` trả `false`, trừ `Stock`, `SaveChangesAsync`, thành công thì `return true`; bắt `DbUpdateConcurrencyException` thì `db.ChangeTracker.Clear()` rồi thử lại. Hết lần thử trả `false`.",
+		"starter": "var p = await db.Products.SingleAsync(x => x.Id == id, ct);\np.Stock -= qty;\nawait db.SaveChangesAsync(ct);\nreturn true;\n",
+		"hints": [
+			"`for (var attempt = 0; attempt < 3; attempt++) { ... }`",
+			"Trong `catch (DbUpdateConcurrencyException)` gọi `db.ChangeTracker.Clear();` để lần sau đọc giá trị mới.",
+		],
+		"solution": "for (var attempt = 0; attempt < 3; attempt++)\n{\n\tvar p = await db.Products.SingleAsync(x => x.Id == id, ct);\n\tif (p.Stock < qty) return false;\n\tp.Stock -= qty;\n\ttry { await db.SaveChangesAsync(ct); return true; }\n\tcatch (DbUpdateConcurrencyException) { db.ChangeTracker.Clear(); }\n}\nreturn false;\n",
+		"explain": "RowVersion biến UPDATE thành `WHERE Id = @id AND RowVersion = @old`; nếu ai đó đã sửa, SaveChanges ném DbUpdateConcurrencyException. Phải xoá tracker (hoặc Reload) để lần đọc kế tiếp lấy dữ liệu mới, và kiểm Stock trên dữ liệu mới. Dưới tranh chấp cao nên dùng UPDATE nguyên tử có điều kiện thay vì retry.",
+		"checks": {
+			"must": [
+				[r"\b(for|while)\s*\(", "vòng thử lại"],
+				[r"catch\s*\(\s*DbUpdateConcurrencyException", "bắt DbUpdateConcurrencyException"],
+				[r"ChangeTracker\s*\.\s*Clear\s*\(|Reload(Async)?\s*\(", "làm mới trạng thái trước khi thử lại"],
+				[r"\bStock\s*<\s*\w+", "kiểm Stock < qty trên dữ liệu mới"],
+				[r"SaveChangesAsync\s*\(", "SaveChangesAsync"],
+			],
+			"forbid": [
+				[r"\block\s*\(", "không dùng lock cho đồng bộ nhiều process"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_rate_limiter",
+		"topic": "ASP.NET Core Pipeline & Config",
+		"level": "mid",
+		"title": "Rate limiter cho endpoint (.NET 7+)",
+		"task": "Giới hạn `/search` tối đa 100 request mỗi 10 giây mỗi chính sách `\"api\"`, không xếp hàng, quá giới hạn trả 429. Dùng `AddRateLimiter` + `AddFixedWindowLimiter(\"api\", ...)` (`PermitLimit`, `Window`, `QueueLimit = 0`), `RejectionStatusCode`, `app.UseRateLimiter()` và `.RequireRateLimiting(\"api\")`.",
+		"starter": "app.MapGet(\"/search\", (string q) => Results.Ok(q));\n",
+		"hints": [
+			"`builder.Services.AddRateLimiter(o => { o.RejectionStatusCode = 429; o.AddFixedWindowLimiter(\"api\", w => { ... }); });`",
+			"`app.UseRateLimiter();` phải gọi trước khi map endpoint dùng chính sách; gắn `.RequireRateLimiting(\"api\")` lên endpoint.",
+		],
+		"solution": "builder.Services.AddRateLimiter(o =>\n{\n\to.RejectionStatusCode = StatusCodes.Status429TooManyRequests;\n\to.AddFixedWindowLimiter(\"api\", w =>\n\t{\n\t\tw.PermitLimit = 100;\n\t\tw.Window = TimeSpan.FromSeconds(10);\n\t\tw.QueueLimit = 0;\n\t});\n});\napp.UseRateLimiter();\napp.MapGet(\"/search\", (string q) => Results.Ok(q)).RequireRateLimiting(\"api\");\n",
+		"explain": "Rate limiter middleware (.NET 7+) từ chối sớm bằng 429 thay vì để request xếp hàng làm cạn thread/kết nối. `QueueLimit = 0` nghĩa là không xếp hàng. Fixed window có thể cho phép dồn đôi ở ranh giới cửa sổ; cần mượt hơn thì dùng sliding window hoặc token bucket.",
+		"checks": {
+			"must": [
+				[r"\.\s*AddRateLimiter\s*\(", "AddRateLimiter"],
+				[r"AddFixedWindowLimiter\s*\(\s*\"api\"", "AddFixedWindowLimiter(\"api\")"],
+				[r"PermitLimit\s*=\s*\d+", "PermitLimit"],
+				[r"\bWindow\s*=\s*TimeSpan", "Window"],
+				[r"\.\s*UseRateLimiter\s*\(", "app.UseRateLimiter()"],
+				[r"\.\s*RequireRateLimiting\s*\(\s*\"api\"", "RequireRateLimiting(\"api\")"],
+			],
+			"forbid": [
+				[r"Thread\s*\.\s*Sleep|Task\s*\.\s*Delay", "không tự làm bằng Sleep/Delay"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_scope_factory_worker",
+		"topic": "DI, Lifetimes & Design",
+		"level": "mid",
+		"title": "Singleton/BackgroundService dùng DbContext qua scope",
+		"task": "`Cleaner : BackgroundService` (singleton) đang inject `AppDb db` (scoped): captive dependency. Inject `IServiceScopeFactory scopes`, trong `ExecuteAsync` tạo `using var scope = scopes.CreateScope()`, lấy `AppDb` bằng `GetRequiredService<AppDb>()` rồi xoá session hết hạn bằng `ExecuteDeleteAsync(stoppingToken)`.",
+		"starter": "public sealed class Cleaner(AppDb db) : BackgroundService\n{\n\tprotected override async Task ExecuteAsync(CancellationToken stoppingToken)\n\t{\n\t\tawait db.Sessions.Where(s => s.ExpiresAt < DateTime.UtcNow).ExecuteDeleteAsync(stoppingToken);\n\t}\n}\n",
+		"hints": [
+			"`public sealed class Cleaner(IServiceScopeFactory scopes) : BackgroundService`",
+			"`using var scope = scopes.CreateScope(); var db = scope.ServiceProvider.GetRequiredService<AppDb>();`",
+		],
+		"solution": "public sealed class Cleaner(IServiceScopeFactory scopes) : BackgroundService\n{\n\tprotected override async Task ExecuteAsync(CancellationToken stoppingToken)\n\t{\n\t\tusing var scope = scopes.CreateScope();\n\t\tvar db = scope.ServiceProvider.GetRequiredService<AppDb>();\n\t\tawait db.Sessions.Where(s => s.ExpiresAt < DateTime.UtcNow).ExecuteDeleteAsync(stoppingToken);\n\t}\n}\n",
+		"explain": "Singleton sống suốt process nên giữ chặt DbContext scoped (không thread-safe, tracker phình, bị dispose). Tạo scope cho mỗi đơn vị công việc cho DbContext vòng đời ngắn đúng nghĩa. Thay thế: `IDbContextFactory<AppDb>`. Bật `ValidateScopes` để bắt lỗi này sớm.",
+		"checks": {
+			"must": [
+				[r"(IServiceScopeFactory|IDbContextFactory\s*<\s*\w+\s*>)", "dùng IServiceScopeFactory hoặc IDbContextFactory"],
+				[r"(CreateScope\s*\(|CreateDbContext(Async)?\s*\()", "tạo scope/DbContext cho mỗi đơn vị việc"],
+				[r"GetRequiredService\s*<\s*\w+\s*>|CreateDbContext", "resolve DbContext từ scope"],
+				[r"ExecuteDeleteAsync\s*\(", "ExecuteDeleteAsync"],
+			],
+			"forbid": [
+				[r"[(,]\s*AppDb\s+\w+", "không inject AppDb scoped vào singleton"],
+			],
+		},
+	},
+	{
+		"id": "lb_net_arraypool_buffer",
+		"topic": "Memory, GC & Performance",
+		"level": "mid",
+		"title": "ArrayPool thay new byte[] (tránh LOH)",
+		"task": "Hàm copy stream cấp phát `new byte[81920]` cho mỗi lần gọi. Mượn buffer từ `ArrayPool<byte>.Shared.Rent(81920)`, đọc/ghi bằng `ReadAsync`/`WriteAsync` (dùng `buf.AsMemory`), và luôn `Return(buf)` trong `finally`.",
+		"starter": "var buf = new byte[81920];\nint n;\nwhile ((n = await input.ReadAsync(buf, 0, buf.Length, ct)) > 0)\n\tawait output.WriteAsync(buf, 0, n, ct);\n",
+		"hints": [
+			"`var buf = ArrayPool<byte>.Shared.Rent(81920);` bọc phần còn lại trong `try { ... } finally { ... }`.",
+			"`ArrayPool<byte>.Shared.Return(buf);` trong finally.",
+		],
+		"solution": "var buf = ArrayPool<byte>.Shared.Rent(81920);\ntry\n{\n\tint n;\n\twhile ((n = await input.ReadAsync(buf.AsMemory(0, buf.Length), ct)) > 0)\n\t\tawait output.WriteAsync(buf.AsMemory(0, n), ct);\n}\nfinally { ArrayPool<byte>.Shared.Return(buf); }\n",
+		"explain": "Mảng từ 85.000 byte trở lên vào LOH, chỉ dọn ở Gen2 và gây phân mảnh; cấp phát lặp lại ở hot path làm GC Gen2 dày. ArrayPool tái sử dụng buffer. `Rent` có thể trả mảng dài hơn yêu cầu nên chỉ dùng đúng số byte `n`, và phải `Return` trong `finally` để không rò rỉ khỏi pool.",
+		"checks": {
+			"must": [
+				[r"ArrayPool\s*<\s*byte\s*>\s*\.\s*Shared\s*\.\s*Rent\s*\(", "Rent từ ArrayPool<byte>.Shared"],
+				[r"\btry\b", "có try"],
+				[r"\bfinally\b.*\.\s*Return\s*\(", "Return trong finally"],
+				[r"\.\s*AsMemory\s*\(", "dùng AsMemory cho ReadAsync/WriteAsync"],
+			],
+			"forbid": [
+				[r"new\s+byte\s*\[", "bỏ new byte[]"],
+			],
+		},
+	},
+]
