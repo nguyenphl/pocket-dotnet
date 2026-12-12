@@ -1963,3 +1963,16 @@ from dotnet_labs import LABS as _LABS  # noqa: E402
 
 SPEC["deeps"] = SPEC["deeps"] + _EXTRA_DEEPS
 SPEC["labs"] = _LABS
+
+import dotnet_extra as _x  # noqa: E402
+
+SPEC["lessons"] = SPEC["lessons"] + _x.LESSONS
+SPEC["shorts"] = SPEC["shorts"] + _x.SHORTS
+SPEC["facts"] = SPEC["facts"] + _x.FACTS
+SPEC["quizzes"] = SPEC["quizzes"] + _x.QUIZZES
+SPEC["twists"] = SPEC["twists"] + _x.TWISTS
+SPEC["whynots"] = SPEC["whynots"] + _x.WHYNOTS
+SPEC["interviews"] = SPEC["interviews"] + _x.INTERVIEWS
+SPEC["topic_drills"] = SPEC["topic_drills"] + _x.DRILLS
+SPEC["deeps"] = SPEC["deeps"] + _x.DEEPS
+SPEC["labs"] = SPEC["labs"] + _x.LABS
