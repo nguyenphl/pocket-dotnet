@@ -184,18 +184,30 @@ SPEC = {
 		{
 			"id": "dn_ef",
 			"level": "mid",
-			"title": "EF Core, IQueryable vs IEnumerable & Tối ưu N+1",
+			"title": "EF Core: IQueryable, AsSplitQuery, N+1 & ExecuteUpdateAsync",
 			"steps": [
 				{
 					"tag": "Bản chất",
 					"heading": "IQueryable dịch sang SQL; IEnumerable kéo cả bảng lên RAM!",
 					"body": (
 						"1) `IQueryable<T>` giữ Expression Tree: mọi `.Where()`, `.OrderBy()`, `.Take()` được EF Core biên dịch thành 1 câu SQL `SELECT ... WHERE ... LIMIT` chạy ngay tại DB.\n"
-						"2) Nếu bạn gọi `.ToList()` sớm hoặc ép kiểu sang `IEnumerable<T>` trước khi `.Where()`, EF Core tải TOÀN BỘ hàng triệu dòng về RAM app rồi C# mới lọc (Client-side evaluation) -> gây OOM crash!\n"
+						"2) Nếu gọi `.ToList()` sớm hoặc ép kiểu sang `IEnumerable<T>` trước khi `.Where()`, EF Core tải TOÀN BỘ hàng triệu dòng về RAM app rồi C# mới lọc (Client-side evaluation) -> gây OOM crash!\n"
 						"3) Tracking mặc định: EF Core giữ snapshot mọi entity trong ChangeTracker để so sánh lúc `SaveChanges()` -> tốn RAM/CPU nếu chỉ đọc."
 					),
 					"code": "var users = await db.Users.AsNoTracking()\n  .Where(u => u.IsActive)\n  .Select(u => new UserDto(u.Id, u.Name))\n  .ToListAsync(ct);",
-					"takeaway": "Query chỉ đọc dùng AsNoTracking() + Select() projection; tránh Include quá sâu gây Cartesian Explosion (hoặc dùng AsSplitQuery()).",
+					"takeaway": "Query chỉ đọc dùng AsNoTracking() + Select() projection; tránh kéo full entity không cần thiết.",
+				},
+				{
+					"tag": "Nâng cao",
+					"heading": "Cartesian Explosion (AsSplitQuery) & Bulk Update (ExecuteUpdateAsync)",
+					"body": (
+						"1) `Include()` nhiều nhánh 1-nhiều (vd: Order -> Items + Payments + Notes) sinh `LEFT JOIN` nhân chéo số dòng (10×5×4 = 200 dòng/Order). Dùng `.AsSplitQuery()` để EF tách thành nhiều câu `SELECT` gọn nhẹ, hoặc tốt nhất là `.Select()` thẳng DTO.\n"
+						"2) Cập nhật/xoá hàng loạt: đừng load `ToListAsync()` rồi `foreach` + `SaveChangesAsync()` (tốn RAM ChangeTracker + N câu UPDATE). Dùng `ExecuteUpdateAsync()` / `ExecuteDeleteAsync()` (.NET 7+) chạy 1 câu SQL trực tiếp tại DB.\n"
+						"3) Hot path lặp lại hàng nghìn lần/s: dùng `EF.CompileAsyncQuery` để cache sẵn Expression Tree -> SQL."
+					),
+					"code": "var orders = await db.Orders.AsNoTracking()\n  .AsSplitQuery()\n  .Include(o => o.Items)\n  .Include(o => o.Payments)\n  .ToListAsync(ct);\n\nawait db.Orders.Where(o => o.Status == Status.Expired)\n  .ExecuteUpdateAsync(s => s.SetProperty(o => o.Status, Status.Cancelled), ct);",
+					"fact": "Lưu ý: ExecuteUpdateAsync() đi thẳng xuống DB nên bỏ qua ChangeTracker, EF Interceptors và Domain Events trong RAM.",
+					"takeaway": "AsSplitQuery() chống Cartesian Explosion; ExecuteUpdateAsync() cho bulk update 0-tracking.",
 				},
 			],
 		},
@@ -245,8 +257,8 @@ SPEC = {
 						"dotnet-counters -> thấy Gen2/LOH tăng không giảm\n"
 						"   └─▶ dotnet-gcdump -> soi GC Root giữ object!"
 					),
-					"code": "dotnet-counters monitor -p <PID> --counters System.Runtime\ndotnet-gcdump collect -p <PID>",
-					"fact": "Trick: `[LoggerMessage(Level = LogLevel.Information, Message = \"Order {Id}\")]` dùng Source Generator của .NET 6+ tạo log KHÔNG boxing, KHÔNG cấp phát mảng params object[]!",
+					"code": "dotnet-counters monitor -p <PID> --counters System.Runtime\ndotnet-gcdump collect -p <PID>\n\npublic static partial class Log {\n  [LoggerMessage(Level = LogLevel.Information, Message = \"Order {OrderId} paid\")]\n  public static partial void OrderPaid(this ILogger logger, long orderId);\n}",
+					"fact": "`[LoggerMessage]` dùng Source Generator (.NET 6+) tạo code log KHÔNG boxing value type, KHÔNG cấp phát mảng `params object[]` như `ILogger.LogInformation(\"Order {Id}\", id)`.",
 					"takeaway": "Biết quy trình dotnet-counters -> dotnet-trace/gcdump là điểm cộng cực lớn ở vòng Senior.",
 				},
 				{
@@ -256,6 +268,70 @@ SPEC = {
 					"code": "builder.Services.AddOpenTelemetry().WithTracing(t => t.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation());",
 					"fact": "Nếu pod Kubernetes bị kill giữa chừng (502 Bad Gateway lúc deploy), kiểm tra `HostOptions.ShutdownTimeout` (nâng lên 30–60s) và `preStop` sleep 5s để kube-proxy kịp rút endpoint!",
 					"takeaway": "Graceful shutdown + CancellationToken + OpenTelemetry traceId giúp hệ thống zero-downtime khi deploy.",
+				},
+			],
+		},
+		{
+			"id": "dn_locking",
+			"level": "adv",
+			"title": "[Staff] Locking, Deadlocks & Lock Ordering (.NET 9 / DB)",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "Circular Wait & Quy tắc Lock Ordering chống Deadlock",
+					"body": (
+						"Deadlock xảy ra khi 2 luồng/transaction giữ tài nguyên ngược thứ tự nhau: Thread 1 giữ `lock(A)` chờ `lock(B)`, Thread 2 giữ `lock(B)` chờ `lock(A)` -> treo vĩnh viễn!\n"
+						"Trong DB (EF Core / Postgres / SQL Server) cũng y hệt: Request 1 chuyển tiền `Acc#10 -> Acc#20` (khóa dòng 10 rồi 20), Request 2 chuyển `Acc#20 -> Acc#10` (khóa dòng 20 rồi 10) -> DB nổ lỗi Deadlock (`40P01` / `1205`)!\n"
+						"Cách triệt tiêu Circular Wait: **Deterministic Lock Ordering** — luôn sắp xếp tài nguyên theo ID tăng dần (`OrderBy(x => x.Id)`) trước khi acquire lock hoặc update nhiều dòng."
+					),
+					"diagram": (
+						"DEADLOCK:  T1: lock(A) -> chờ B  |  T2: lock(B) -> chờ A\n"
+						"AN TOÀN:   Sort ID tăng dần -> Cả T1 & T2 đều lock(min) rồi lock(max)"
+					),
+					"code": "var (first, second) = fromId < toId ? (fromId, toId) : (toId, fromId);\nvar accounts = await db.Accounts\n  .Where(a => a.Id == first || a.Id == second)\n  .OrderBy(a => a.Id) // Lock ordering nhất quán!\n  .ToListAsync(ct);",
+					"takeaway": "Luôn sắp xếp khóa/ID theo thứ tự cố định (OrderBy) trước khi khóa nhiều object hoặc update nhiều dòng DB.",
+				},
+				{
+					"tag": "Nâng cao",
+					"heading": "System.Threading.Lock (.NET 9) vs SemaphoreSlim vs Channel<T>",
+					"body": (
+						"1) `System.Threading.Lock` (.NET 9+): thay thế `lock(object)` cũ, tối ưu hơn Monitor, hỗ trợ `using (_lock.EnterScope())`. CẤM `await` bên trong vì lock gắn với Thread ID!\n"
+						"2) `SemaphoreSlim(1, 1)`: dùng khi vùng critical section CÓ `await` I/O. Bắt buộc `await _sem.WaitAsync(ct)` và `Release()` trong `finally` (quên `finally` = kẹt vĩnh viễn nếu throw).\n"
+						"3) `Channel<T>`: khi không muốn khóa lẫn nhau mà muốn tách Producer/Consumer bất đồng bộ, có `BoundedChannelOptions` chống tràn RAM."
+					),
+					"code": "private readonly Lock _syncLock = new(); // .NET 9\nusing (_syncLock.EnterScope()) { _count++; }\n\nawait _sem.WaitAsync(ct);\ntry { await CallExternalAsync(ct); }\nfinally { _sem.Release(); }",
+					"fact": "Với `lock(_syncLock)` trên .NET 9 khi biến kiểu `System.Threading.Lock`, compiler tự gọi `EnterScope()` thay vì `Monitor.Enter`.",
+					"takeaway": "Sync ngắn -> System.Threading.Lock (.NET 9); Async gate -> SemaphoreSlim.WaitAsync + finally; Pipeline -> Bounded Channel<T>.",
+				},
+			],
+		},
+		{
+			"id": "dn_concurrency_idempotency",
+			"level": "adv",
+			"title": "[Staff] Chống Oversell, RowVersion, Idempotency & Outbox/Inbox",
+			"steps": [
+				{
+					"tag": "Thực chiến",
+					"heading": "Chống Oversell: Atomic ExecuteUpdateAsync vs Optimistic Concurrency",
+					"body": (
+						"Mẫu Read-Then-Write (`FindAsync` -> `if (Stock >= qty)` -> `Stock -= qty` -> `SaveChangesAsync`) CHẮC CHẮN gây Oversell (Lost Update) khi 100 request Flash Sale đọc cùng `Stock = 1`!\n"
+						"2 cách xử lý chuẩn:\n"
+						"1) **Atomic Conditional Update (`ExecuteUpdateAsync`)**: đẩy điều kiện `Stock >= qty` xuống thẳng `UPDATE ... WHERE Id = @id AND Stock >= @qty`. Nếu `affectedRows == 0` -> hết hàng!\n"
+						"2) **Optimistic Concurrency**: gắn `[Timestamp] byte[] RowVersion` (SQL Server) hoặc `.UseXminAsConcurrencyToken()` (Postgres `xmin`) hoặc `[ConcurrencyCheck]`. EF thêm `WHERE RowVersion = @old`; nếu có người sửa trước -> ném `DbUpdateConcurrencyException`."
+					),
+					"code": "var rows = await db.Products\n  .Where(p => p.Id == id && p.Stock >= qty)\n  .ExecuteUpdateAsync(s => s.SetProperty(p => p.Stock, p => p.Stock - qty), ct);\nif (rows == 0) return Results.Conflict(\"Out of stock\");",
+					"takeaway": "Trừ kho/số dư tải cao dùng Atomic ExecuteUpdateAsync (WHERE Stock >= qty); cập nhật phức tạp dùng RowVersion/xmin + bắt DbUpdateConcurrencyException.",
+				},
+				{
+					"tag": "MSA",
+					"heading": "Idempotency-Key & Outbox (MassTransit/CAP) + Inbox",
+					"body": (
+						"1) **Idempotency-Key**: DB Transaction KHÔNG chống được việc client mobile retry `POST /payments` do rớt gói response 200 OK. Phải lưu `Idempotency-Key` (Unique Index / Redis) kèm response để trả lại kết quả cũ.\n"
+						"2) **Outbox**: EF Core **KHÔNG có sẵn Outbox built-in**! Nếu tự gọi `SaveChangesAsync()` rồi `Publish()` sẽ dính lỗi Dual-Write. Dùng **MassTransit** (`cfg.AddEntityFrameworkOutbox<AppDbContext>(o => o.UseBusOutbox())`), **DotNetCore.CAP**, hoặc tự tạo bảng `OutboxMessages` chung transaction + worker.\n"
+						"3) **Inbox**: Broker gửi At-Least-Once có thể trùng message -> Consumer dùng bảng `InboxState` / Unique `MessageId` để đảm bảo xử lý đúng 1 lần."
+					),
+					"code": "builder.Services.AddMassTransit(x => {\n  x.AddEntityFrameworkOutbox<AppDbContext>(o => {\n    o.UsePostgres();\n    o.UseBusOutbox();\n  });\n});",
+					"takeaway": "API ghi cần Idempotency-Key; Event-driven cần Outbox (MassTransit/CAP) + Inbox chống trùng.",
 				},
 			],
 		},
@@ -270,6 +346,12 @@ SPEC = {
 		{"id": "dns7", "title": "IOptionsSnapshot vs Monitor", "core": "Snapshot là Scoped (reload mỗi request); Monitor là Singleton (reload nóng qua OnChange).", "analogy": "Snapshot là tờ báo sáng đọc mỗi lượt; Monitor là bảng điện tử tự nhảy số ngay khi có tin.", "one_liner": "Dùng ValidateOnStart() kèm IOptionsMonitor nếu Singleton cần đọc config cập nhật nóng."},
 		{"id": "dns8", "title": "[LoggerMessage] 0-Alloc", "core": "Source-generated logging không boxing value type và không cấp phát mảng params object[].", "analogy": "In sẵn mẫu phiếu điền tên thay vì mỗi lần viết lại cả tờ từ đầu.", "one_liner": "Dùng [LoggerMessage] trên hot path để giảm rác Gen 0 cho GC."},
 		{"id": "dns9", "title": "Graceful Shutdown (SIGTERM)", "core": "Truyền CancellationToken từ Request/StopAsync xuống DB & preStop hook để không rớt 502 lúc deploy.", "analogy": "Đóng cửa hàng: ngừng nhận khách mới trước, phục vụ xong khách đang ăn rồi mới tắt đèn.", "one_liner": "Phối hợp Graceful Shutdown + CancellationToken + preStop sleep 5s trên Kubernetes."},
+		{"id": "dns10", "title": "Lock Ordering & Deadlock", "core": "Khóa nhiều object hoặc update nhiều dòng DB ngược thứ tự ID gây Circular Wait -> Deadlock.", "analogy": "2 người đi vào cầu hẹp từ 2 đầu và không ai chịu lùi; quy ước ai số nhỏ đi trước thì thông suốt.", "one_liner": "Luôn OrderBy(x => x.Id) trước khi acquire nhiều lock hoặc update batch trong DB."},
+		{"id": "dns11", "title": "Lock (.NET 9) vs SemaphoreSlim", "core": "System.Threading.Lock dùng EnterScope() cho sync; SemaphoreSlim.WaitAsync() + finally Release() cho async.", "analogy": "Lock là chìa khóa gắn chặt vào tay 1 người (thread); SemaphoreSlim là thẻ ra vào có thể nhờ người khác trả.", "one_liner": "Sync ngắn -> System.Threading.Lock (.NET 9); có await bên trong -> SemaphoreSlim(1, 1) + finally."},
+		{"id": "dns12", "title": "Chống Oversell (Stock >= qty)", "core": "Read-Then-Write gây Lost Update; dùng ExecuteUpdateAsync có WHERE Stock >= qty hoặc RowVersion/xmin.", "analogy": "Thay vì đếm hàng trên kệ rồi mới ra quầy trừ, hãy trừ thẳng tại quầy với điều kiện còn đủ hàng.", "one_liner": "Dùng ExecuteUpdateAsync (WHERE Stock >= qty) kiểm tra affectedRows == 0, hoặc IsRowVersion()."},
+		{"id": "dns13", "title": "AsSplitQuery & Cartesian Explosion", "core": "Include nhiều nhánh 1-nhiều tạo LEFT JOIN nhân chéo số dòng; AsSplitQuery tách thành nhiều SELECT.", "analogy": "Thay vì in 1 bảng ghép lặp lại thông tin đơn hàng 200 lần, hãy in 1 tờ đơn + 1 tờ chi tiết riêng.", "one_liner": "Dùng Select() DTO là tốt nhất; nếu buộc Include nhiều collection hãy bật AsSplitQuery()."},
+		{"id": "dns14", "title": "Outbox (MassTransit/CAP) & Inbox", "core": "EF Core không có Outbox built-in; MassTransit AddEntityFrameworkOutbox lưu event chung DB transaction.", "analogy": "Ghi đơn + bỏ thư vào hòm thư nội bộ trong cùng 1 lúc, rồi có người đi thu gom gửi ra bưu điện.", "one_liner": "Dùng MassTransit EF Outbox / DotNetCore.CAP chống Dual-Write và InboxState chống xử lý trùng."},
+		{"id": "dns15", "title": "Idempotency-Key & Fencing Token", "core": "Idempotency-Key chống retry POST tạo trùng đơn; Fencing Token / RowVersion chặn zombie pod sau GC pause.", "analogy": "Số thứ tự giao dịch trên biên lai: thu ngân thấy số cũ đã xử lý thì trả lại biên lai cũ, không thu tiền lại.", "one_liner": "Mọi POST thanh toán/tạo đơn cần Idempotency-Key; distributed lock cần Fencing Token / RowVersion."},
 	],
 	"twists": [
 		{
@@ -727,6 +809,493 @@ SPEC = {
 			),
 			"senior": "Tách rõ 2 probe: **Liveness (`/healthz`)** chỉ check app còn sống/không deadlock (`200 OK`); **Readiness (`/readyz`)** mới check Postgres/Redis/Broker để K8s tạm rút Pod khỏi Load Balancer mà KHÔNG restart Pod.",
 			"exception": "Chỉ cho Liveness fail khi chính tiến trình app bị kẹt vĩnh viễn không thể tự phục hồi (Deadlock / corrupted state).",
+		},
+	],
+	"topic_drills": [
+		{
+			"id": "td_async",
+			"title": "Async/Await, ThreadPool & Deadlock",
+			"summary": "ThreadPool Starvation, ValueTask<T>, async void, ConfigureAwait & CancellationToken",
+			"questions": [
+				{
+					"id": "td_async_1",
+					"q": "Đoạn code dưới đây chạy trong ASP.NET Core API dưới tải 200 RPS. Hiện tượng gì xảy ra ở production?",
+					"code": "app.MapGet(\"/orders/{id}\", (int id, OrderService svc) =>\n{\n    var order = svc.GetOrderAsync(id).Result;\n    return Results.Ok(order);\n});",
+					"options": [
+						"ThreadPool Starvation: thread bị block chờ I/O, request mới xếp hàng, CPU thấp nhưng latency vọt lên vài chục giây",
+						"ASP.NET Core tự chuyển .Result thành await nên không ảnh hưởng",
+						"Gây StackOverflowException ngay ở request đầu tiên",
+						"Tăng throughput vì không phải cấp phát Async State Machine",
+					],
+					"answer": 0,
+					"explain": ".Result giữ cứng ThreadPool thread trong khi continuation sau await bên trong GetOrderAsync lại cần ThreadPool thread để chạy. Dưới tải cao, ThreadPool hill-climbing thêm thread rất chậm (~1-2 thread/giây) khiến API treo dù CPU thấp.",
+				},
+				{
+					"id": "td_async_2",
+					"q": "Hàm `GetCachedPriceAsync` trả về `ValueTask<decimal>`. Cách sử dụng nào sau đây gây Undefined Behavior / bug nghiêm trọng?",
+					"code": "ValueTask<decimal> vt = GetCachedPriceAsync(sku);\nvar results = await Task.WhenAll(vt.AsTask(), OtherAsync()); // (A)\nvar a = await vt; // (B)\nvar b = await vt; // (C)",
+					"options": [
+						"Await cùng một ValueTask nhiều lần (B rồi C) hoặc dùng song song với AsTask() sau khi đã await",
+						"Chỉ await vt đúng 1 lần ngay tại dòng gọi",
+						"Chuyển vt.AsTask() trước khi truyền vào Task.WhenAll",
+						"Dùng ValueTask<T> cho cache hit đồng bộ >90%",
+					],
+					"answer": 0,
+					"explain": "ValueTask<T> có thể bọc một IValueTaskSource được tái sử dụng (pooled). Await nó 2 lần hoặc gọi .Result trước khi xong có thể đọc nhầm kết quả của request khác hoặc ném InvalidOperationException.",
+				},
+				{
+					"id": "td_async_3",
+					"q": "Vì sao `async void` bị xem là 'bom nổ chậm' trong backend .NET?",
+					"code": "public async void SendAuditLog(string msg)\n{\n    await _http.PostAsJsonAsync(\"/audit\", msg);\n}",
+					"options": [
+						"Exception ném ra bên trong không thể catch ở caller và sẽ làm sập (crash) toàn bộ process",
+						"Compiler C# không cho phép dùng await bên trong async void",
+						"async void luôn chạy trên UI main thread nên làm chậm API",
+						"async void tự động tạo OS Thread mới mỗi lần gọi",
+					],
+					"answer": 0,
+					"explain": "async void không trả về Task để caller await hay gắn try/catch. Mọi unhandled exception được đẩy thẳng lên SynchronizationContext/ThreadPool gây UnhandledException và terminate process.",
+				},
+				{
+					"id": "td_async_4",
+					"q": "Khi nào bạn BẮT BUỘC phải viết `.ConfigureAwait(false)` trong code C# hiện đại?",
+					"options": [
+						"Khi viết Shared Library / NuGet SDK có thể được gọi từ app có SynchronizationContext (WPF, WinForms, ASP.NET Framework cũ)",
+						"Ở mọi dòng await trong ASP.NET Core Minimal API",
+						"Bên trong BackgroundService để tránh Captive Dependency",
+						"Khi dùng System.Threading.Channels",
+					],
+					"answer": 0,
+					"explain": "ASP.NET Core không có SynchronizationContext nên .ConfigureAwait(false) là thừa trong app API. Nhưng thư viện dùng chung (SDK) phải dùng .ConfigureAwait(false) để tránh deadlock nếu caller trên WinForms/WPF gọi .Result.",
+				},
+				{
+					"id": "td_async_5",
+					"q": "Khi user bấm F5 hoặc Gateway timeout sau 5s, làm sao để DB query 30s trong ASP.NET Core tự động huỷ ngay?",
+					"options": [
+						"Nhận `CancellationToken ct` từ endpoint và truyền xuyên suốt xuống `ToListAsync(ct)` / `SaveChangesAsync(ct)`",
+						"Bọc query trong `Task.Run(() => ...)`",
+						"Đặt `HttpContext.Response.StatusCode = 499` ở Middleware",
+						"Dùng `GC.Collect()` trong `IExceptionHandler`",
+					],
+					"answer": 0,
+					"explain": "Kestrel gắn `HttpContext.RequestAborted` vào `CancellationToken` parameter của endpoint. Truyền `ct` xuống EF Core/ADO.NET/HttpClient giúp driver gửi lệnh hủy tới DB ngay khi client ngắt kết nối.",
+				},
+			],
+		},
+		{
+			"id": "td_concurrency",
+			"title": "Concurrency, Lock Ordering, SemaphoreSlim & Channel<T>",
+			"summary": "Deadlock prevention, System.Threading.Lock (.NET 9), SemaphoreSlim, ConcurrentDictionary & Channel<T>",
+			"questions": [
+				{
+					"id": "td_conc_1",
+					"q": "Hai request chuyển tiền chạy song song: Req 1 chuyển `Acc#10 -> Acc#20`, Req 2 chuyển `Acc#20 -> Acc#10`. Cách nào triệt tiêu hoàn toàn nguy cơ Deadlock?",
+					"code": "await TransferAsync(fromId: 10, toId: 20, amount: 50);\nawait TransferAsync(fromId: 20, toId: 10, amount: 30);",
+					"options": [
+						"Deterministic Lock Ordering: luôn sắp xếp ID tăng dần (`OrderBy(a => a.Id)`) trước khi khóa/update các dòng",
+						"Tăng CommandTimeout lên 120 giây để DB tự chờ nhau",
+						"Đổi Isolation Level từ ReadCommitted sang Serializable",
+						"Dùng `Task.WhenAll` cho 2 câu UPDATE chạy cùng lúc",
+					],
+					"answer": 0,
+					"explain": "Deadlock xảy ra do Circular Wait (Req 1 giữ 10 chờ 20, Req 2 giữ 20 chờ 10). Sắp xếp tài nguyên theo thứ tự xác định (min ID -> max ID) phá vỡ điều kiện Circular Wait ở cả C# lock lẫn DB row locks.",
+				},
+				{
+					"id": "td_conc_2",
+					"q": "Trong .NET 9, đoạn code nào dùng đúng `System.Threading.Lock` mới và đoạn nào bị lỗi biên dịch?",
+					"code": "private readonly Lock _gate = new();\n// A: using (_gate.EnterScope()) { _count++; }\n// B: lock (_gate) { await SaveAsync(); }",
+					"options": [
+						"A hợp lệ và nhanh hơn Monitor; B lỗi biên dịch vì không được `await` bên trong `lock`",
+						"Cả A và B đều hợp lệ trên .NET 9",
+						"A lỗi vì Lock không implement IDisposable; B hợp lệ",
+						"Cả A và B đều gây ThreadPool Starvation",
+					],
+					"answer": 0,
+					"explain": "System.Threading.Lock (.NET 9) dùng `EnterScope()` (trả về ref struct Scope) nhanh hơn Monitor trên object. Tuy nhiên, cả `lock` lẫn `EnterScope()` đều gắn chặt với Thread ID nên compiler C# cấm `await` bên trong.",
+				},
+				{
+					"id": "td_conc_3",
+					"q": "Đoạn code dùng `SemaphoreSlim` để bảo vệ critical section async có lỗi chí mạng gì ở production?",
+					"code": "await _sem.WaitAsync(ct);\nawait _paymentClient.ChargeAsync(req, ct);\n_sem.Release();",
+					"options": [
+						"Nếu `ChargeAsync` ném exception hoặc `ct` cancel sau WaitAsync, `_sem.Release()` không chạy -> khóa chết vĩnh viễn mọi request sau!",
+						"`WaitAsync` không hỗ trợ chạy trên nhiều thread",
+						"`SemaphoreSlim(1, 1)` tự động khóa luôn cả các Pod Kubernetes khác",
+						"Phải gọi `Release(0)` thay vì `Release()`",
+					],
+					"answer": 0,
+					"explain": "Luôn phải bọc phần sau `await _sem.WaitAsync(ct)` trong `try { ... } finally { _sem.Release(); }` để đảm bảo nhả semaphore dù có exception xảy ra.",
+				},
+				{
+					"id": "td_conc_4",
+					"q": "Lỗi tiềm ẩn khi dùng `ConcurrentDictionary.GetOrAdd(key, factory)` để khởi tạo một resource đắt tiền (như HttpClient/Connection) là gì?",
+					"code": "var client = _clients.GetOrAdd(tenantId, id => CreateExpensiveClient(id));",
+					"options": [
+						"`valueFactory` có thể bị gọi chạy 2 lần song song bởi 2 thread khác nhau khi cùng miss key (gây leak resource bị bỏ đi)",
+						"`ConcurrentDictionary` sẽ throw `InvalidOperationException` nếu 2 thread cùng gọi `GetOrAdd`",
+						"`GetOrAdd` khóa toàn bộ dictionary nên làm nghẽn mọi key khác",
+						"`ConcurrentDictionary` chỉ hoạt động với key kiểu `int`",
+					],
+					"answer": 0,
+					"explain": "ConcurrentDictionary không giữ lock trong lúc thực thi `valueFactory`. Nếu cần đảm bảo factory chỉ chạy đúng 1 lần, hãy lưu `ConcurrentDictionary<string, Lazy<Client>>`.",
+				},
+				{
+					"id": "td_conc_5",
+					"q": "Vì sao `Channel.CreateBounded<Job>(1000)` vượt trội hơn `BlockingCollection<Job>` và `Channel.CreateUnbounded<Job>()` trong ASP.NET Core Worker?",
+					"options": [
+						"`BoundedChannel` hỗ trợ `await ReadAsync` (0 thread bị block khi rỗng) và tạo backpressure chặn OOM khi producer bơm quá nhanh",
+						"`Channel<T>` tự động lưu xuống đĩa (disk) khi Pod restart",
+						"`BlockingCollection<T>` không thread-safe khi có nhiều consumer",
+						"`UnboundedChannel` nhanh hơn vì không cần cấp phát bộ nhớ",
+					],
+					"answer": 0,
+					"explain": "BlockingCollection.Take() block cứng 1 OS thread khi rỗng. Unbounded Channel không giới hạn queue nên dễ nổ OOM nếu consumer chậm. Bounded Channel vừa async hoàn toàn vừa có backpressure (`FullMode.Wait`).",
+				},
+			],
+		},
+		{
+			"id": "td_efcore",
+			"title": "EF Core Tracking, N+1 & ExecuteUpdateAsync",
+			"summary": "IQueryable vs IEnumerable, AsNoTracking + Projection, AsSplitQuery & Bulk Operations",
+			"questions": [
+				{
+					"id": "td_ef_1",
+					"q": "Hàm repository dưới đây có lỗi hiệu năng nghiêm trọng gì khi bảng `Orders` có 2 triệu dòng?",
+					"code": "public IEnumerable<Order> GetAll() => _db.Orders;\n// Controller:\nvar recent = repo.GetAll().Where(o => o.UserId == 42).Take(10).ToList();",
+					"options": [
+						"Trả về `IEnumerable<Order>` làm `.Where()` và `.Take(10)` chạy trên RAM C# sau khi EF Core tải toàn bộ 2 triệu dòng về!",
+						"EF Core tự động tối ưu `IEnumerable` thành SQL `WHERE` nên không sao",
+						"Gây lỗi `NullReferenceException` vì thiếu `AsNoTracking()`",
+						"`Take(10)` không hoạt động trên `IEnumerable`",
+					],
+					"answer": 0,
+					"explain": "Khi chuyển `DbSet` (`IQueryable`) sang `IEnumerable`, các toán tử LINQ phía sau dùng `Enumerable.Where` (LINQ to Objects) thay vì `Queryable.Where` (Expression Tree -> SQL).",
+				},
+				{
+					"id": "td_ef_2",
+					"q": "Khi query 1 Order kèm 3 collection 1-nhiều (`Items`, `Payments`, `AuditLogs`), câu SQL đơn lẻ của EF Core gặp vấn đề gì và sửa thế nào?",
+					"code": "var orders = await db.Orders\n  .Include(o => o.Items)\n  .Include(o => o.Payments)\n  .Include(o => o.AuditLogs)\n  .ToListAsync(ct);",
+					"options": [
+						"Cartesian Explosion (nhân chéo số dòng lặp lại dữ liệu Order); sửa bằng `.AsSplitQuery()` hoặc `.Select()` sang DTO",
+						"EF Core không cho phép `Include` quá 2 bảng cùng lúc",
+						"Gây Deadlock ở mức Transaction",
+						"Bắt buộc phải bật Lazy Loading Proxies mới chạy được",
+					],
+					"answer": 0,
+					"explain": "Nhiều `LEFT JOIN` trên các quan hệ 1-nhiều độc lập nhân số dòng theo tích (10 × 5 × 10 = 500 dòng cho 1 Order). `.AsSplitQuery()` tách thành các `SELECT` riêng biệt, hoặc dùng `.Select()` chỉ lấy field cần thiết.",
+				},
+				{
+					"id": "td_ef_3",
+					"q": "Tại sao endpoint chỉ đọc danh sách nên dùng `.AsNoTracking().Select(x => new Dto(...))` thay vì query entity bình thường?",
+					"options": [
+						"Bỏ qua việc tạo snapshot trong ChangeTracker (giảm RAM/CPU) và SQL chỉ `SELECT` đúng các cột cần thiết",
+						"`AsNoTracking()` giúp SQL Server tự tạo Index mới",
+						"`Select()` tự động cache kết quả vào Redis",
+						"Không dùng `AsNoTracking()` thì `ToListAsync()` không chạy async được",
+					],
+					"answer": 0,
+					"explain": "ChangeTracker lưu bản sao mọi entity được track để phát hiện thay đổi khi SaveChanges(). Với read-only endpoint, AsNoTracking() + Select() DTO giảm mạnh memory allocation và network payload.",
+				},
+				{
+					"id": "td_ef_4",
+					"q": "Cần đánh dấu `Status = Expired` cho 50.000 đơn hàng quá hạn. Cách nào tối ưu nhất trong EF Core 8/9?",
+					"code": "await db.Orders\n  .Where(o => o.Status == Status.Pending && o.CreatedAt < cutoff)\n  .ExecuteUpdateAsync(s => s.SetProperty(o => o.Status, Status.Expired), ct);",
+					"options": [
+						"Dùng `ExecuteUpdateAsync` như trên vì nó dịch thành 1 câu SQL `UPDATE ... WHERE` không load entity vào RAM",
+						"Load `ToListAsync()`, dùng `foreach` sửa `Status` rồi gọi `SaveChangesAsync()`",
+						"Gọi `SaveChangesAsync()` sau mỗi dòng trong `foreach`",
+						"Dùng `AsNoTracking()` rồi gọi `UpdateRange()` + `SaveChangesAsync()`",
+					],
+					"answer": 0,
+					"explain": "`ExecuteUpdateAsync` / `ExecuteDeleteAsync` (.NET 7+) thực thi thẳng 1 câu SQL tại DB, tránh nạp 50.000 entity vào ChangeTracker và tránh 50.000 lệnh UPDATE lẻ. Lưu ý: nó bỏ qua EF Interceptors/Domain Events.",
+				},
+				{
+					"id": "td_ef_5",
+					"q": "Vòng lặp `foreach (var order in orders)` truy cập `order.Items.Count` khi bật `UseLazyLoadingProxies()` gây lỗi gì?",
+					"options": [
+						"N+1 Query: phát sinh 1 query lấy `orders` + N query riêng lẻ tới DB cho mỗi `order.Items`",
+						"EF Core tự động gộp thành 1 câu JOIN duy nhất",
+						"Chỉ tải `Items` của phần tử đầu tiên",
+						"Ném `OutOfMemoryException` ngay tại dòng `foreach`",
+					],
+					"answer": 0,
+					"explain": "Lazy Loading âm thầm bắn 1 round-trip SQL mỗi lần chạm navigation property trong vòng lặp (hoặc khi JSON serializer serialize object). Nên tắt Lazy Loading và dùng projection/eager loading.",
+				},
+			],
+		},
+		{
+			"id": "td_oversell",
+			"title": "Oversell, RowVersion & Idempotency-Key",
+			"summary": "Atomic ExecuteUpdateAsync, Optimistic Concurrency (RowVersion/xmin), Idempotency-Key & Fencing Token",
+			"questions": [
+				{
+					"id": "td_over_1",
+					"q": "Trong Flash Sale chỉ còn `Stock = 1`, 50 request đến cùng lúc chạy đoạn code sau. Điều gì xảy ra?",
+					"code": "var p = await db.Products.FindAsync(id, ct);\nif (p!.Stock < qty) return Results.Conflict();\np.Stock -= qty;\nawait db.SaveChangesAsync(ct);",
+					"options": [
+						"Oversell (Lost Update): nhiều request cùng đọc `Stock = 1`, cùng trừ thành `0` và ghi đè nhau -> bán lố hàng!",
+						"EF Core tự động khóa dòng `Products` lúc `FindAsync` nên luôn an toàn",
+						"`SaveChangesAsync` tự động kiểm tra `Stock >= 0` nếu không có cấu hình thêm",
+						"SQL Server tự động chuyển sang Serializable",
+					],
+					"answer": 0,
+					"explain": "Read-Then-Write không có lock hay concurrency token sẽ bị Lost Update dưới ReadCommitted. Nhiều transaction cùng đọc Stock = 1 trước khi bất kỳ ai kịp commit.",
+				},
+				{
+					"id": "td_over_2",
+					"q": "Cách nào chống Oversell hiệu năng cao nhất (không cần retry vòng lặp) cho thao tác trừ tồn kho đơn giản?",
+					"code": "var rows = await db.Products\n  .Where(p => p.Id == id && p.Stock >= qty)\n  .ExecuteUpdateAsync(s => s.SetProperty(p => p.Stock, p => p.Stock - qty), ct);",
+					"options": [
+						"Atomic Conditional Update (`ExecuteUpdateAsync` kèm `WHERE Stock >= qty`) và kiểm tra `rows == 0` để trả `409 Conflict`",
+						"Dùng `AsNoTracking()` trước khi `FindAsync()`",
+						"Dùng `lock(typeof(Product))` trong Controller khi chạy 5 Pod Kubernetes",
+						"Dùng `Guid.NewGuid()` làm Primary Key",
+					],
+					"answer": 0,
+					"explain": "Đẩy điều kiện `Stock >= qty` xuống thẳng câu lệnh SQL `UPDATE` là atomic ở mức row lock của DB. Chỉ số lượng request đủ tồn kho mới có `affectedRows == 1`; các request sau nhận `0`.",
+				},
+				{
+					"id": "td_over_3",
+					"q": "Khi dùng Optimistic Concurrency trong EF Core (`[Timestamp] byte[] RowVersion` hoặc Postgres `UseXminAsConcurrencyToken()`), chuyện gì xảy ra nếu 2 request cùng sửa 1 dòng?",
+					"options": [
+						"Request đến sau gặp `affectedRows == 0` do `WHERE RowVersion = @old` không khớp -> EF Core ném `DbUpdateConcurrencyException`",
+						"DB tự động merge 2 thay đổi lại với nhau",
+						"Request sau ghi đè âm thầm lên request trước",
+						"EF Core tự động retry vô hạn cho tới khi thành công",
+					],
+					"answer": 0,
+					"explain": "Optimistic Concurrency không giữ lock lâu; nó kiểm tra version lúc `UPDATE`. Nếu version đã đổi, `DbUpdateConcurrencyException` được ném ra để app quyết định retry có giới hạn hoặc trả `409 Conflict`.",
+				},
+				{
+					"id": "td_over_4",
+					"q": "Vì sao API `POST /payments` đã bọc trong `DB Transaction` nhưng vẫn có thể trừ tiền khách 2 lần khi mạng 4G chập chờn?",
+					"options": [
+						"Server đã commit DB xong nhưng gói `200 OK` bị rớt -> Client retry gửi lại request mới -> cần `Idempotency-Key`",
+						"Vì `DB Transaction` không hoạt động với `async/await`",
+						"Vì Kestrel tự động chạy lại mỗi `POST` request 2 lần",
+						"Vì thiếu `AsSplitQuery()`",
+					],
+					"answer": 0,
+					"explain": "DB Transaction chỉ bảo vệ tính toàn vẹn trong 1 request. Để chống duplicate từ network retry, client phải gửi `Idempotency-Key` (UUID) và server lưu Unique Key + response để trả lại kết quả cũ.",
+				},
+				{
+					"id": "td_over_5",
+					"q": "Pod A lấy được Redis Lock (`TTL = 10s`), nhưng bị GC Pause 12 giây nên hết hạn lock; Pod B lấy lock ghi DB xong thì Pod A tỉnh dậy ghi đè tiếp. Giải pháp triệt để là gì?",
+					"options": [
+						"Kết hợp **Fencing Token** (monotonic token) hoặc **Optimistic Concurrency (`RowVersion`/`xmin`)** ở DB để DB từ chối lượt ghi cũ",
+						"Tăng Redis Lock TTL lên 1 giờ",
+						"Tắt Garbage Collector trên Pod A",
+						"Dùng `System.Threading.Lock` thay cho Redis Lock",
+					],
+					"answer": 0,
+					"explain": "Distributed lock thuần dựa trên TTL không an toàn tuyệt đối trước GC pause/clock drift. Tầng lưu trữ (DB) phải kiểm tra Fencing Token (`WHERE token < @newToken`) hoặc `RowVersion`.",
+				},
+			],
+		},
+		{
+			"id": "td_outbox",
+			"title": "Outbox (MassTransit/CAP), Inbox & Kafka/RabbitMQ",
+			"summary": "Dual-write problem, MassTransit EF Outbox vs DotNetCore.CAP, Inbox deduplication, Partition Key & DLQ",
+			"questions": [
+				{
+					"id": "td_out_1",
+					"q": "Phát biểu nào ĐÚNG về Outbox Pattern trong hệ sinh thái .NET & EF Core?",
+					"options": [
+						"EF Core KHÔNG có sẵn Outbox built-in; phải dùng thư viện như MassTransit (`AddEntityFrameworkOutbox<AppDbContext>`) / DotNetCore.CAP hoặc tự tạo bảng Outbox chung Transaction",
+						"EF Core 8 có sẵn `db.EnableOutbox()` không cần thư viện ngoài",
+						"Gọi `await db.SaveChangesAsync()` rồi `await bus.Publish()` là đã đảm bảo không bao giờ mất event",
+						"Outbox chỉ dùng được với MongoDB, không dùng được với Postgres/SQL Server",
+					],
+					"answer": 0,
+					"explain": "EF Core chỉ là ORM, không tích hợp Outbox/Message Broker. Gọi SaveChangesAsync rồi Publish tách rời gây lỗi Dual-Write nếu app crash giữa 2 dòng. MassTransit EF Outbox hoặc DotNetCore.CAP lưu message vào DB trong cùng transaction.",
+				},
+				{
+					"id": "td_out_2",
+					"q": "Trong cấu hình MassTransit dưới đây, `UseBusOutbox()` kết hợp `InboxState` giải quyết 2 bài toán nào?",
+					"code": "x.AddEntityFrameworkOutbox<AppDbContext>(o => {\n  o.UsePostgres();\n  o.UseBusOutbox();\n});",
+					"options": [
+						"Outbox chống mất event khi crash sau SaveChanges (Dual-Write); Inbox lọc trùng `MessageId` khi Broker gửi lại (At-Least-Once)",
+						"Thay thế hoàn toàn RabbitMQ/Kafka bằng bảng Postgres",
+						"Tự động nén payload JSON bằng Brotli",
+						"Cho phép 1 Consumer xử lý không cần `CancellationToken`",
+					],
+					"answer": 0,
+					"explain": "Outbox đảm bảo Atomicity giữa ghi DB và publish event. Ở phía Consumer, Broker (RabbitMQ/Kafka) đảm bảo At-Least-Once nên có thể giao trùng -> bảng InboxState chặn xử lý lặp.",
+				},
+				{
+					"id": "td_out_3",
+					"q": "Khi scale lên 8 Consumer đọc Kafka cho topic `order-events`, sự kiện `ORDER_PAID` bị xử lý TRƯỚC `ORDER_CREATED`. Nguyên nhân và cách sửa?",
+					"options": [
+						"Publish không set Partition Key nên 2 event rơi vào 2 partition khác nhau -> phải dùng `orderId` làm Partition Key",
+						"Kafka không hỗ trợ thứ tự trong cùng 1 partition",
+						"Do Consumer dùng `async/await` thay vì `.Result`",
+						"Phải giảm số Consumer xuống còn 1 cho toàn bộ hệ thống",
+					],
+					"answer": 0,
+					"explain": "Kafka chỉ đảm bảo thứ tự nghiêm ngặt bên trong CÙNG 1 Partition. Đặt `orderId` làm Message/Partition Key đảm bảo mọi event của cùng 1 đơn hàng đi tuần tự vào đúng 1 partition.",
+				},
+				{
+					"id": "td_out_4",
+					"q": "Một message bị sai schema JSON (Poison Pill) liên tục fail khi Consumer parse. Nếu để retry vô hạn về đầu queue sẽ gây ra hậu quả gì?",
+					"options": [
+						"Chiếm dụng worker và làm tắc nghẽn toàn bộ message hợp lệ phía sau; phải cấu hình MaxRetry rồi đẩy sang Dead Letter Queue (DLQ)",
+						"Message tự động được sửa lại sau 10 lần retry",
+						"Broker tự động xóa message sau 30 giây mà không cần cấu hình",
+						"Làm tăng tốc độ xử lý của các partition khác",
+					],
+					"answer": 0,
+					"explain": "Poison Pill không bao giờ xử lý thành công dù retry bao nhiêu lần. Phải giới hạn retry (vd 3-5 lần) rồi chuyển sang DLQ + bắn alert để kỹ sư kiểm tra.",
+				},
+				{
+					"id": "td_out_5",
+					"q": "Tại sao gửi Email xác nhận, cộng điểm Loyalty và đẩy Analytics KHÔNG nên gọi HTTP đồng bộ từ `OrderService.Checkout()`?",
+					"options": [
+						"Gây Cascading Failure nếu Email Service chậm/chết, tăng latency Checkout và không hấp thụ được spike tải Flash Sale",
+						"Vì `HttpClient` chỉ gọi được tối đa 1 service trong 1 request",
+						"Vì HTTP không truyền được JSON qua các microservice",
+						"Vì DI Container không cho inject nhiều Typed HttpClient",
+					],
+					"answer": 0,
+					"explain": "Các side-effect không cần kết quả tức thì cho UI nên đẩy qua Message Queue (Outbox + Worker) để decouple, tăng availability và làm phẳng tải (load leveling).",
+				},
+			],
+		},
+		{
+			"id": "td_resilience",
+			"title": "Resilience, Polly, Rate Limit & Graceful Shutdown",
+			"summary": "HttpClient Socket Exhaustion, Polly Backoff+Jitter+Breaker, Rate Limiter & K8s Graceful Shutdown",
+			"questions": [
+				{
+					"id": "td_res_1",
+					"q": "Đoạn code tạo `new HttpClient()` trong `using` ở mỗi request gây lỗi gì ở traffic cao, và `static HttpClient` mặc định bị lỗi gì?",
+					"code": "using var client = new HttpClient();\nvar res = await client.GetAsync(url, ct);",
+					"options": [
+						"`new HttpClient()` gây cạn kiệt socket (`TIME_WAIT`); `static HttpClient` không cập nhật DNS mới -> dùng `IHttpClientFactory`",
+						"`using HttpClient` gây memory leak vì không gọi Dispose",
+						"`static HttpClient` không thread-safe khi gọi `GetAsync` song song",
+						"`IHttpClientFactory` tạo 1 TCP connection mới cho mỗi request",
+					],
+					"answer": 0,
+					"explain": "Dispose HttpClient đóng TCP connection nhưng OS giữ socket ở TIME_WAIT nhiều phút -> cạn ephemeral ports. `IHttpClientFactory` pool HttpMessageHandler và xoay vòng định kỳ (mặc định 2 phút) để refresh DNS.",
+				},
+				{
+					"id": "td_res_2",
+					"q": "Khi Payment Gateway trả `503 Service Unavailable` do quá tải, chiến lược Retry nào của Polly là chuẩn Production?",
+					"options": [
+						"Exponential Backoff + Jitter + Circuit Breaker (và chỉ retry `GET` hoặc `POST` có `Idempotency-Key`)",
+						"Retry ngay lập tức 5 lần liên tiếp (0ms delay) cho mọi request",
+						"Retry cả lỗi `400 Bad Request` và `401 Unauthorized`",
+						"Tăng Timeout lên 5 phút để chờ",
+					],
+					"answer": 0,
+					"explain": "Retry ngay lập tức gây Retry Storm (nhân tải gấp 5 lần đánh sập service đang yếu). Exponential Backoff + Jitter giãn đều request, còn Circuit Breaker ngắt mạch bảo vệ cả hai phía.",
+				},
+				{
+					"id": "td_res_3",
+					"q": "Nhược điểm của `FixedWindowRateLimiter` (100 req/phút) trong `AddRateLimiter` khi chạy 10 Pod Kubernetes là gì?",
+					"options": [
+						"Bị Boundary Burst (lọt 200 req quanh mốc chuyển phút) và bộ đếm nằm trong RAM từng Pod nên tổng cụm thành 1.000 req/phút",
+						"FixedWindowRateLimiter chặn luôn cả Kubernetes Liveness Probe mặc định",
+						"Không thể trả HTTP 429 Too Many Requests",
+						"Chỉ hoạt động trên Minimal API, không dùng được với Controller",
+					],
+					"answer": 0,
+					"explain": "Fixed Window dễ bị burst gấp đôi ở ranh giới cửa sổ thời gian, và in-memory rate limiter không đồng bộ giữa các Pod. Production multi-pod cần Redis + Sliding Window/Token Bucket ở Gateway.",
+				},
+				{
+					"id": "td_res_4",
+					"q": "Khi rolling update trên Kubernetes, vì sao hay xuất hiện lỗi `502 Bad Gateway` trong vài giây đầu dù đã có `CancellationToken`?",
+					"options": [
+						"Pod nhận `SIGTERM` và tắt Kestrel ngay trước khi kube-proxy/Load Balancer kịp rút IP Pod khỏi endpoints -> cần `preStop: sleep 5` + `ShutdownTimeout`",
+						"Do `UseAuthorization()` chạy trước `UseAuthentication()`",
+						"Do `dotnet-gcdump` đang chạy nền",
+						"Do `HybridCache` xóa toàn bộ Redis khi Pod tắt",
+					],
+					"answer": 0,
+					"explain": "Việc cập nhật iptables/endpoints của kube-proxy diễn ra bất đồng bộ với `SIGTERM`. Thêm lifecycle `preStop` (sleep 5s) giúp traffic mới ngừng bay vào Pod trong lúc Kestrel drain các request đang chạy.",
+				},
+				{
+					"id": "td_res_5",
+					"q": "Tại sao Kubernetes Liveness Probe (`/healthz`) KHÔNG nên query kiểm tra Postgres hay Redis?",
+					"options": [
+						"Nếu DB giật mạng 3s, K8s tưởng toàn bộ Pod API bị treo và restart đồng loạt cả cụm -> tạo bão connection làm DB sập dây chuyền (Death Spiral)",
+						"Vì ASP.NET Core HealthChecks không hỗ trợ kiểm tra Postgres",
+						"Vì Liveness Probe chỉ chấp nhận HTTP POST",
+						"Vì kiểm tra DB ở `/healthz` sẽ tắt `AsNoTracking()`",
+					],
+					"answer": 0,
+					"explain": "Tách rõ Liveness (`/healthz`: chỉ check app process sống) và Readiness (`/readyz`: check DB/Redis/Broker để tạm rút Pod khỏi Load Balancer mà không restart Pod).",
+				},
+			],
+		},
+		{
+			"id": "td_memory",
+			"title": "Memory, Span<T>, LOH & [LoggerMessage]",
+			"summary": "LOH (>=85KB), ArrayPool<T>, Span<T> 0-alloc, [LoggerMessage] Source Generator & dotnet-gcdump",
+			"questions": [
+				{
+					"id": "td_mem_1",
+					"q": "Vì sao cấp phát liên tục mảng `new byte[100_000]` trên hot path lại làm RAM tiến trình tăng cao và GC nặng nề?",
+					"options": [
+						"Object >= 85.000 bytes đi thẳng vào LOH (Large Object Heap), ít được compact nên gây phân mảnh bộ nhớ và kích hoạt Gen 2 GC",
+						"Mảng 100KB được cấp phát trên Stack làm tràn StackOverflow",
+						"CLR không bao giờ thu hồi mảng byte[]",
+						"Mảng >= 85KB tự động chuyển sang Pinned Object Heap (POH)",
+					],
+					"answer": 0,
+					"explain": "Mọi object >= 85KB vào LOH (thu hồi cùng Gen 2 GC). Cấp phát/hủy liên tục gây phân mảnh LOH; giải pháp chuẩn là thuê/trả buffer qua `ArrayPool<byte>.Shared`.",
+				},
+				{
+					"id": "td_mem_2",
+					"q": "Vì sao `Span<T>` giúp parse chuỗi trên hot path đạt 0-allocation, nhưng lại không thể làm field của một `class` hoặc dùng qua `await`?",
+					"code": "ReadOnlySpan<char> code = header.AsSpan().Slice(0, 8);",
+					"options": [
+						"`Span<T>` là `ref struct` chỉ sống trên Stack để đảm bảo an toàn bộ nhớ, nên không thể lưu trên Heap (field của class hay async state machine)",
+						"`Span<T>` là kiểu reference type nằm ở LOH",
+						"`Span<T>` tự động khóa thread hiện tại bằng Monitor",
+						"Chỉ dùng được `Span<T>` trong dự án NativeAOT",
+					],
+					"answer": 0,
+					"explain": "`Span<T>` là `ref struct` (stack-only). Nếu cần truyền lát cắt bộ nhớ qua biên `await` hoặc lưu trong field của class, hãy dùng `Memory<T>` / `ReadOnlyMemory<T>`.",
+				},
+				{
+					"id": "td_mem_3",
+					"q": "Trên hot path 10.000 RPS, `[LoggerMessage]` hơn `logger.LogInformation(\"Order {Id}\", orderId)` ở điểm nào?",
+					"code": "[LoggerMessage(Level = LogLevel.Information, Message = \"Order {Id}\")]\npublic static partial void LogOrder(this ILogger logger, long id);",
+					"options": [
+						"Source Generator tạo code kiểm tra `IsEnabled` trước và không boxing `long` hay cấp phát mảng `params object[]`",
+						"`[LoggerMessage]` tự động đẩy log lên OpenTelemetry Collector mà không cần cấu hình",
+						"`[LoggerMessage]` lưu log vào SQL Server nhanh hơn Serilog",
+						"Loại bỏ hoàn toàn I/O đĩa khi ghi log",
+					],
+					"answer": 0,
+					"explain": "`LogInformation(string, params object[])` luôn cấp phát mảng `object[]` và box value types (`int`, `long`, `Guid`) kể cả khi LogLevel bị tắt. `[LoggerMessage]` (.NET 6+) tạo code strongly-typed 0-alloc.",
+				},
+				{
+					"id": "td_mem_4",
+					"q": "Nghi ngờ service .NET trên production bị Memory Leak (Gen 2 & LOH tăng liên tục không giảm). Quy trình điều tra chuẩn nhất là gì?",
+					"options": [
+						"Xem `gen-2-gc-count`/`loh-size` bằng `dotnet-counters`, sau đó lấy snapshot nhẹ bằng `dotnet-gcdump collect` để soi GC Root",
+						"Gọi `GC.Collect(2)` mỗi 5 giây bằng BackgroundService",
+						"Khởi động lại server mỗi đêm mà không cần đo",
+						"Tăng `DOTNET_GCHeapHardLimit` lên gấp 10 lần",
+					],
+					"answer": 0,
+					"explain": "`dotnet-gcdump` chỉ thu thập đồ thị tham chiếu object (GC Roots) nên file nhẹ và ít làm treo app hơn full memory dump, giúp tìm nhanh nguyên nhân (event chưa hủy đăng ký, cache không giới hạn, CancellationTokenSource chưa Dispose).",
+				},
+				{
+					"id": "td_mem_5",
+					"q": "Khi cần cấp phát buffer cố định (pinned) cho I/O hoặc native interop trong .NET 5+ mà không cản trở GC compact Gen 0/1, ta dùng API nào?",
+					"options": [
+						"`GC.AllocateArray<byte>(size, pinned: true)` để đưa thẳng vào Pinned Object Heap (POH)",
+						"`fixed (byte* p = new byte[1024])` giữ mãi trong vòng lặp",
+						"`stackalloc byte[1_000_000]` trên Stack",
+						"`new byte[1024]` rồi gọi `GC.KeepAlive`",
+					],
+					"answer": 0,
+					"explain": "POH (Pinned Object Heap) tách các object bị pin ra khỏi vùng heap thông thường, giúp GC thoải mái compact Gen 0/1/2 mà không bị 'đinh' ghim cản đường.",
+				},
+			],
 		},
 	],
 }
